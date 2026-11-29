@@ -11,4 +11,4 @@
 - 首次启动可登录、注册或本机使用；绑定 GitHub 后可找回账号、跨设备同步。
 
 ## 预览
-![桌面月历及清单预览](docs/previews/set.png)
+![桌面月历及清单预览](docs/previews/overview.jpg)
