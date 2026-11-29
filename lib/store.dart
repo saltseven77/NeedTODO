@@ -12,6 +12,9 @@ import 'package:url_launcher/url_launcher.dart';
 import 'model.dart';
 import 'course.dart';
 import 'storage.dart';
+import 'platform_services.dart' show native;
+
+import 'package:flutter/services.dart' show MissingPluginException;
 
 Document mergeDocuments(Document local, Document remote) {
   final tasks = {for (final t in remote.tasks) t.id: t};
@@ -298,6 +301,7 @@ class AppStore extends ChangeNotifier {
   Timer? _timer;
   HttpServer? _ipc;
   Process? _calendar;
+  Stopwatch? _calendarStarted;
   bool _openingCalendar = false;
   final String _ipcToken = base64UrlEncode(
     List.generate(32, (_) => Random.secure().nextInt(256)),
@@ -909,8 +913,25 @@ class AppStore extends ChangeNotifier {
     _openingCalendar = true;
     try {
       if (_calendar != null) {
-        calendarOpenSignal++;
-        return;
+        bool alive = true;
+        if ((_calendarStarted?.elapsed.inSeconds ?? 10) >= 10) {
+          try {
+            alive =
+                await native.invokeMethod<bool>(
+                  'calendarAlive',
+                  _calendar!.pid,
+                ) ??
+                true;
+          } on MissingPluginException {
+            /* Keep compatibility with the previous runner. */
+          }
+        }
+        if (alive) {
+          calendarOpenSignal++;
+          return;
+        }
+        _calendar?.kill();
+        _calendar = null;
       }
       _ipc ??= await HttpServer.bind(InternetAddress.loopbackIPv4, 0)
         ..listen(_handlePeer);
@@ -919,10 +940,12 @@ class AppStore extends ChangeNotifier {
         '${_ipc!.port}',
         _ipcToken,
       ]);
+      _calendarStarted = Stopwatch()..start();
+      final child = _calendar!;
       _calendar!.stdout.drain<void>();
       _calendar!.stderr.drain<void>();
-      _calendar!.exitCode.then((_) {
-        _calendar = null;
+      child.exitCode.then((_) {
+        if (identical(_calendar, child)) _calendar = null;
       });
     } finally {
       _openingCalendar = false;

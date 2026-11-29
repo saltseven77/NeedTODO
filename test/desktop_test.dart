@@ -16,12 +16,16 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test('calendar-only startup hides the first frame without hiding later manual shows', () async {
     final calls = <String>[];
+    final skipped = <bool>[];
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(const MethodChannel('window_manager'), (
       call,
     ) async {
       calls.add(call.method);
+      if (call.method == 'setSkipTaskbar') {
+        skipped.add(call.arguments['isSkipTaskbar'] as bool);
+      }
       return call.method.startsWith('is') ? false : null;
     });
     addTearDown(
@@ -39,6 +43,7 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(calls.first, 'hide');
     expect(calls, contains('setSkipTaskbar'));
+    expect(skipped.last, true);
     calls.clear();
     controller.onWindowEvent('show');
     await Future<void>.delayed(Duration.zero);
@@ -150,7 +155,7 @@ void main() {
       final c = DesktopController(MemoryStorage(), calendar: true);
       await c.editing(true);
       await c.setEmbedded(true);
-      await expectLater(c.editing(false), throwsA(isA<PlatformException>()));
+      await c.editing(false);
       expect(c.embedded, false);
       expect(c.locked, false);
       expect(c.busy, false);

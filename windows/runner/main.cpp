@@ -29,13 +29,21 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (!calendar) {
     singleton = CreateMutexW(nullptr, FALSE, L"Local\\NeedTODO.Flutter.Main");
     if (singleton && GetLastError() == ERROR_ALREADY_EXISTS) {
-      EnumWindows([](HWND hwnd, LPARAM) -> BOOL {
-        if (GetPropW(hwnd, L"NeedTODO.Primary")) {
-          PostMessage(hwnd, FlutterWindow::kRestoreMessage, 0, 0);
-          return FALSE;
-        }
-        return TRUE;
-      }, 0);
+      HWND existing = nullptr;
+      for (int retry = 0; retry < 50 && !existing; ++retry) {
+        EnumWindows([](HWND hwnd, LPARAM value) -> BOOL {
+          if (GetPropW(hwnd, L"NeedTODO.Primary")) {
+            *reinterpret_cast<HWND*>(value) = hwnd; return FALSE;
+          }
+          return TRUE;
+        }, reinterpret_cast<LPARAM>(&existing));
+        if (!existing) Sleep(100);
+      }
+      if (existing) {
+        DWORD owner = 0; GetWindowThreadProcessId(existing, &owner);
+        AllowSetForegroundWindow(owner);
+        PostMessage(existing, FlutterWindow::kRestoreMessage, 0, 0);
+      }
       CloseHandle(singleton);
       CoUninitialize();
       return EXIT_SUCCESS;

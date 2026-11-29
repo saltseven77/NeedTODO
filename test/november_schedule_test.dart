@@ -26,8 +26,10 @@ void main() {
     const area = Rect.fromLTWH(-1920, 0, 1920, 1040);
     const anchor = Rect.fromLTWH(-68, 972, 68, 68);
     final note = floatingNoteBounds(anchor, area);
-    expect(note, const Rect.fromLTWH(-380, 710, 380, 330));
-    expect(anchor.topLeft - note.topLeft, const Offset(312, 262));
+    final layout = floatingNoteLayout(anchor, area);
+    expect(layout.note.shift(note.topLeft).overlaps(anchor), false);
+    expect(layout.note.shift(note.topLeft).right, lessThan(anchor.left));
+    expect(layout.ballOffset + note.topLeft, anchor.topLeft);
     expect(area.contains(note.topLeft), true);
   });
   testWidgets('reminder wheels respond to mouse dragging and scrolling', (

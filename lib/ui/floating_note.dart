@@ -26,17 +26,35 @@ class FloatingNote extends StatefulWidget {
 }
 
 class _FloatingNoteState extends State<FloatingNote> {
-  Timer? hover;
+  Timer? hover, watch;
   void show(bool visible) {
     hover?.cancel();
     hover = Timer(Duration(milliseconds: visible ? 350 : 200), () {
-      widget.desktop.guard(() => widget.desktop.showBallNote(visible));
+      widget.desktop.guard(() async {
+        final inside = await widget.desktop.pointerOverNote();
+        if ((!visible && inside == true) || (visible && inside == false)) {
+          return;
+        }
+        await widget.desktop.showBallNote(visible);
+        watch?.cancel();
+        if (widget.desktop.noteVisible) {
+          watch = Timer.periodic(const Duration(milliseconds: 200), (_) {
+            widget.desktop.guard(() async {
+              if (await widget.desktop.pointerOverNote() == false) {
+                watch?.cancel();
+                await widget.desktop.showBallNote(false);
+              }
+            });
+          });
+        }
+      });
     });
   }
 
   @override
   void dispose() {
     hover?.cancel();
+    watch?.cancel();
     super.dispose();
   }
 
@@ -59,6 +77,7 @@ class _FloatingNoteState extends State<FloatingNote> {
               child: GestureDetector(
                 onPanStart: (_) {
                   hover?.cancel();
+                  watch?.cancel();
                   d.guard(() async {
                     await d.showBallNote(false);
                     await windowManager.startDragging();
@@ -77,10 +96,10 @@ class _FloatingNoteState extends State<FloatingNote> {
             ),
             if (d.noteVisible)
               Positioned(
-                left: d.noteBallOffset.dx > 150 ? 8 : 80,
-                top: 8,
-                width: 288,
-                height: 304,
+                left: d.notePanelRect.left,
+                top: d.notePanelRect.top,
+                width: d.notePanelRect.width,
+                height: d.notePanelRect.height,
                 child: Container(
                   padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
                   decoration: BoxDecoration(

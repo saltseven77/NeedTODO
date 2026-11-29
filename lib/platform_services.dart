@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show min;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
@@ -495,17 +496,85 @@ class PlatformServices {
   }
 }
 
-Rect floatingNoteBounds(Rect anchor, Rect workArea) {
-  final left = anchor.left + 380 <= workArea.right
-      ? anchor.left
-      : anchor.right - 380;
-  return Rect.fromLTWH(
-    left.clamp(workArea.left, workArea.right - 380).toDouble(),
-    anchor.top.clamp(workArea.top, workArea.bottom - 330).toDouble(),
-    380,
-    330,
+class FloatingNoteLayout {
+  final Rect bounds, note;
+  final Offset ballOffset;
+  const FloatingNoteLayout(this.bounds, this.note, this.ballOffset);
+}
+
+FloatingNoteLayout floatingNoteLayout(Rect anchor, Rect workArea) {
+  const gap = 6.0, pad = 8.0;
+  final area = workArea.deflate(pad);
+  final width = min(288.0, area.width), height = min(304.0, area.height);
+  final x = (anchor.center.dx - width / 2)
+      .clamp(area.left, area.right - width)
+      .toDouble();
+  final y = (anchor.center.dy - height / 2)
+      .clamp(area.top, area.bottom - height)
+      .toDouble();
+  final above = Rect.fromLTWH(x, anchor.top - gap - height, width, height);
+  final below = Rect.fromLTWH(x, anchor.bottom + gap, width, height);
+  final left = Rect.fromLTWH(anchor.left - gap - width, y, width, height);
+  final right = Rect.fromLTWH(anchor.right + gap, y, width, height);
+  final lower = anchor.center.dy > area.center.dy,
+      onRight = anchor.center.dx > area.center.dx;
+  final candidates = lower
+      ? (onRight ? [left, above, right, below] : [above, right, left, below])
+      : (onRight ? [left, below, above, right] : [right, below, above, left]);
+  Rect? panel = candidates
+      .where(
+        (r) =>
+            area.contains(r.topLeft) &&
+            r.right <= area.right &&
+            r.bottom <= area.bottom,
+      )
+      .firstOrNull;
+  // On small work areas choose a smaller free strip; never cover the ball.
+  if (panel == null) {
+    final free = [
+      Rect.fromLTRB(
+        area.left,
+        area.top,
+        area.right,
+        (anchor.top - gap).clamp(area.top, area.bottom),
+      ),
+      Rect.fromLTRB(
+        area.left,
+        (anchor.bottom + gap).clamp(area.top, area.bottom),
+        area.right,
+        area.bottom,
+      ),
+      Rect.fromLTRB(
+        area.left,
+        area.top,
+        (anchor.left - gap).clamp(area.left, area.right),
+        area.bottom,
+      ),
+      Rect.fromLTRB(
+        (anchor.right + gap).clamp(area.left, area.right),
+        area.top,
+        area.right,
+        area.bottom,
+      ),
+    ]..sort((a, b) => (b.width * b.height).compareTo(a.width * a.height));
+    final space = free.first;
+    panel = Rect.fromLTWH(
+      space.left,
+      space.top,
+      min(width, space.width),
+      min(height, space.height),
+    );
+  }
+  final bounds = anchor.expandToInclude(panel.inflate(pad));
+  return FloatingNoteLayout(
+    bounds,
+    panel.shift(-bounds.topLeft),
+    anchor.topLeft - bounds.topLeft,
   );
 }
+
+Rect floatingNoteBounds(Rect anchor, Rect workArea) =>
+    floatingNoteLayout(anchor, workArea).bounds;
 
 class DesktopController extends ChangeNotifier with WindowListener {
   final JsonStorage storage;
@@ -572,6 +641,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
     final saved = await storage.read(key) ?? {};
     expanded = _rect(saved['expanded']);
     ball = _rect(saved['ball']);
+    if (ball != null) ball = Rect.fromLTWH(ball!.left, ball!.top, 68, 68);
     locked = saved['locked'] == true;
     embedded = calendar && (locked || saved['embedded'] == true);
     if (embedded) locked = true;
@@ -594,6 +664,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
     );
     await windowManager.setPreventClose(true);
     await windowManager.setResizable(!locked);
+    native.setMethodCallHandler(_handleNativeCall);
     windowManager.addListener(this);
     if (showWindow) await windowManager.show();
   }
@@ -607,7 +678,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
     guard(() async {
       await windowManager.hide();
       await windowManager.setOpacity(1);
-      await windowManager.setSkipTaskbar(false);
+      await windowManager.setSkipTaskbar(true);
     });
   }
 
@@ -621,7 +692,33 @@ class DesktopController extends ChangeNotifier with WindowListener {
   }
 
   @override
-  void onWindowMove() => _changed();
+  void onWindowMove() {
+    if (!collapsed) _changed();
+  }
+
+  @override
+  void onWindowMoved() {
+    if (!collapsed || busy) return;
+    guard(() async {
+      busy = true;
+      _saveTimer?.cancel();
+      try {
+        final root = await windowManager.getBounds();
+        final anchor = Rect.fromLTWH(
+          root.left + noteBallOffset.dx,
+          root.top + noteBallOffset.dy,
+          68,
+          68,
+        );
+        await configureBallCanvas(anchor);
+        await persist();
+        notifyListeners();
+      } finally {
+        busy = false;
+      }
+    });
+  }
+
   @override
   void onWindowResize() => _changed();
   @override
@@ -633,20 +730,37 @@ class DesktopController extends ChangeNotifier with WindowListener {
   @override
   void onWindowUnmaximize() {
     maximized = false;
+    guard(refreshLayout);
     notifyListeners();
+  }
+
+  Future<void> refreshLayout() async {
+    try {
+      await native.invokeMethod('refreshLayout');
+    } on MissingPluginException {
+      /* Older runner. */
+    }
   }
 
   Future<void> toggleMaximize() async {
     if (busy || collapsed || locked) return;
-    if (maximized) {
-      await windowManager.unmaximize();
-      maximized = false;
-    } else {
-      await saveNow();
-      await windowManager.maximize();
-      maximized = true;
+    if (!maximized) await saveNow();
+    busy = true;
+    _saveTimer?.cancel();
+    try {
+      if (maximized) {
+        await windowManager.unmaximize();
+        if (expanded != null) await windowManager.setBounds(expanded!);
+        maximized = false;
+      } else {
+        await windowManager.maximize();
+        maximized = true;
+      }
+      await refreshLayout();
+    } finally {
+      busy = false;
+      notifyListeners();
     }
-    notifyListeners();
   }
 
   @override
@@ -692,10 +806,24 @@ class DesktopController extends ChangeNotifier with WindowListener {
   }
 
   Future<void> saveNow() async {
-    if (busy || maximized || noteVisible) return;
+    if (busy ||
+        maximized ||
+        noteVisible ||
+        await windowManager.isMinimized() ||
+        await windowManager.isMaximized()) {
+      return;
+    }
     final r = await windowManager.getBounds();
+    if (busy || maximized || noteVisible || r.left < -10000 || r.top < -10000) {
+      return;
+    }
     if (collapsed) {
-      ball = r;
+      ball = Rect.fromLTWH(
+        r.left + noteBallOffset.dx,
+        r.top + noteBallOffset.dy,
+        68,
+        68,
+      );
     } else if (docked == null) {
       expanded = r;
     }
@@ -727,46 +855,99 @@ class DesktopController extends ChangeNotifier with WindowListener {
 
   bool noteVisible = false;
   Offset noteBallOffset = Offset.zero;
-  Rect? _noteAnchor;
+  Rect notePanelRect = const Rect.fromLTWH(80, 8, 288, 304);
+  Rect? _noteBounds;
+  Future<bool?> pointerOverNote() async {
+    if (_noteBounds == null) return null;
+    try {
+      final point =
+          await screenRetriever.getCursorScreenPoint() - _noteBounds!.topLeft;
+      return ballInputRegions.any((r) => r.contains(point));
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  Future<Rect> hoverWorkArea(Rect anchor) async {
+    final displays = await screenRetriever.getAllDisplays();
+    final display =
+        displays
+            .where(
+              (d) =>
+                  ((d.visiblePosition ?? Offset.zero) &
+                          (d.visibleSize ?? d.size))
+                      .contains(anchor.center),
+            )
+            .firstOrNull ??
+        await screenRetriever.getPrimaryDisplay();
+    return (display.visiblePosition ?? Offset.zero) &
+        (display.visibleSize ?? display.size);
+  }
+
+  List<Rect> get ballInputRegions {
+    final ballRect = noteBallOffset & const Size(68, 68);
+    final regions = <Rect>[ballRect];
+    if (noteVisible) {
+      regions.add(notePanelRect.inflate(4));
+      if (notePanelRect.right <= ballRect.left ||
+          notePanelRect.left >= ballRect.right) {
+        regions.add(
+          Rect.fromLTRB(
+            notePanelRect.right <= ballRect.left
+                ? notePanelRect.right
+                : ballRect.right,
+            ballRect.center.dy - 8,
+            notePanelRect.right <= ballRect.left
+                ? ballRect.left
+                : notePanelRect.left,
+            ballRect.center.dy + 8,
+          ),
+        );
+      } else {
+        regions.add(
+          Rect.fromLTRB(
+            ballRect.center.dx - 8,
+            notePanelRect.bottom <= ballRect.top
+                ? notePanelRect.bottom
+                : ballRect.bottom,
+            ballRect.center.dx + 8,
+            notePanelRect.bottom <= ballRect.top
+                ? ballRect.top
+                : notePanelRect.top,
+          ),
+        );
+      }
+    }
+    return regions;
+  }
+
+  Future<void> updateBallRegion() async {
+    final regions = ballInputRegions;
+    await native.invokeMethod(
+      'ballRegion',
+      regions.map((r) => [r.left, r.top, r.right, r.bottom]).toList(),
+    );
+  }
+
+  Future<void> configureBallCanvas(Rect anchor) async {
+    ball = await clamp(Rect.fromLTWH(anchor.left, anchor.top, 68, 68));
+    final layout = floatingNoteLayout(ball!, await hoverWorkArea(ball!));
+    noteBallOffset = layout.ballOffset;
+    notePanelRect = layout.note;
+    _noteBounds = layout.bounds;
+    await windowManager.setBounds(layout.bounds);
+    await updateBallRegion();
+  }
+
   Future<void> _noteWork = Future.value();
   Future<void> showBallNote(bool visible) {
     final work = _noteWork.then((_) async {
       if (!collapsed || busy || visible == noteVisible) return;
-      busy = true;
-      try {
-        if (visible) {
-          _noteAnchor = await windowManager.getBounds();
-          final displays = await screenRetriever.getAllDisplays();
-          final display =
-              displays
-                  .where(
-                    (d) => Rect.fromLTWH(
-                      d.visiblePosition?.dx ?? 0,
-                      d.visiblePosition?.dy ?? 0,
-                      d.visibleSize?.width ?? d.size.width,
-                      d.visibleSize?.height ?? d.size.height,
-                    ).contains(_noteAnchor!.center),
-                  )
-                  .firstOrNull ??
-              await screenRetriever.getPrimaryDisplay();
-          final origin = display.visiblePosition ?? Offset.zero;
-          final size = display.visibleSize ?? display.size;
-          final target = floatingNoteBounds(_noteAnchor!, origin & size);
-          noteBallOffset = _noteAnchor!.topLeft - target.topLeft;
-          noteVisible = true;
-          notifyListeners();
-          await windowManager.setBounds(target);
-        } else {
-          final anchor = _noteAnchor;
-          noteVisible = false;
-          noteBallOffset = Offset.zero;
-          if (anchor != null) await windowManager.setBounds(anchor);
-          _noteAnchor = null;
-          notifyListeners();
-        }
-      } finally {
-        busy = false;
-      }
+      // The ball canvas already has its final size. Hover changes only painting
+      // and its input region, so no resize or move can synthesize mouse exits.
+      noteVisible = visible;
+      await updateBallRegion();
+      notifyListeners();
     });
     _noteWork = work.catchError((Object _) {});
     return work;
@@ -786,12 +967,12 @@ class DesktopController extends ChangeNotifier with WindowListener {
       collapsed = true;
       await windowManager.setMinimumSize(const Size(68, 68));
       await windowManager.setResizable(false);
-      await windowManager.setBounds(
-        await clamp(
-          ball ??
-              Rect.fromLTWH(expanded?.left ?? 60, expanded?.top ?? 60, 68, 68),
-        ),
+      await configureBallCanvas(
+        ball ??
+            Rect.fromLTWH(expanded?.left ?? 60, expanded?.top ?? 60, 68, 68),
       );
+      await windowManager.setSkipTaskbar(false);
+      await persist();
       await windowManager.setAlwaysOnTop(true);
       notifyListeners();
     } finally {
@@ -811,7 +992,27 @@ class DesktopController extends ChangeNotifier with WindowListener {
         await windowManager.setSkipTaskbar(false);
       }
       if (embedded) await native.invokeMethod('embed', false);
-      if (collapsed) ball = await windowManager.getBounds();
+      if (await windowManager.isMinimized()) await windowManager.restore();
+      if (await windowManager.isFullScreen()) {
+        await windowManager.setFullScreen(false);
+      }
+      if (maximized || await windowManager.isMaximized()) {
+        await windowManager.unmaximize();
+      }
+      maximized = false;
+      if (collapsed) {
+        final root = await windowManager.getBounds();
+        ball = Rect.fromLTWH(
+          root.left + noteBallOffset.dx,
+          root.top + noteBallOffset.dy,
+          68,
+          68,
+        );
+        await native.invokeMethod('ballRegion', null);
+        noteBallOffset = Offset.zero;
+        _noteBounds = null;
+      }
+      await windowManager.setSkipTaskbar(false);
       collapsed = false;
       docked = null;
       await windowManager.setMinimumSize(const Size(340, 440));
@@ -825,6 +1026,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
       await persist();
       notifyListeners();
       if (embedded) await native.invokeMethod('embed', true);
+      await refreshLayout();
     } finally {
       busy = false;
     }
@@ -874,13 +1076,23 @@ class DesktopController extends ChangeNotifier with WindowListener {
       await persist();
       notifyListeners();
     } catch (_) {
-      embedded = previous;
-      locked = previousLock;
-      await windowManager.setResizable(!previousLock);
-      if (!_editing && previous) await native.invokeMethod('embed', true);
-      rethrow;
+      if (value) {
+        embedded = false;
+        locked = false;
+        await native.invokeMethod('embed', false);
+        await windowManager.setResizable(true);
+        await windowManager.show();
+        await refreshLayout();
+        await persist();
+      } else {
+        embedded = previous;
+        locked = previousLock;
+        await windowManager.setResizable(!previousLock);
+        rethrow;
+      }
     } finally {
       busy = false;
+      notifyListeners();
     }
   }
 
@@ -908,8 +1120,9 @@ class DesktopController extends ChangeNotifier with WindowListener {
           locked = false;
           await windowManager.setResizable(true);
           await persist();
+          await windowManager.show();
+          await refreshLayout();
           notifyListeners();
-          rethrow;
         }
       }
     } finally {
@@ -919,6 +1132,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
 
   Future<void> hideCalendar() async {
     await saveNow();
+    await windowManager.setSkipTaskbar(true);
     await windowManager.hide();
   }
 
@@ -983,26 +1197,40 @@ class DesktopController extends ChangeNotifier with WindowListener {
     await persist();
   }
 
+  Future<void> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'desktopEmbedFailed') {
+      guard(() async {
+        embedded = false;
+        locked = false;
+        await native.invokeMethod('embed', false);
+        await windowManager.setResizable(true);
+        await windowManager.show();
+        await refreshLayout();
+        await persist();
+        notifyListeners();
+      });
+      return;
+    }
+    if (call.method != 'trayAction') return;
+    guard(() async {
+      switch (call.arguments) {
+        case 1:
+          await expand();
+        case 2:
+          await onOpenCalendar?.call();
+        case 3:
+          await windowManager.show();
+          if (!collapsed) await collapse();
+        case 4:
+          await quit();
+        case 5:
+          await hideToTray();
+      }
+    });
+  }
+
   Future<void> initializeTray() async {
     if (calendar) return;
-    native.setMethodCallHandler((call) async {
-      if (call.method != 'trayAction') return;
-      guard(() async {
-        switch (call.arguments) {
-          case 1:
-            await expand();
-          case 2:
-            await onOpenCalendar?.call();
-          case 3:
-            await windowManager.show();
-            if (!collapsed) await collapse();
-          case 4:
-            await quit();
-          case 5:
-            await hideToTray();
-        }
-      });
-    });
     await native.invokeMethod('trayEnable', true);
     trayReady = true;
   }
@@ -1010,6 +1238,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
   Future<void> hideToTray() async {
     await showBallNote(false);
     await saveNow();
+    await windowManager.setSkipTaskbar(true);
     await windowManager.hide();
   }
 
