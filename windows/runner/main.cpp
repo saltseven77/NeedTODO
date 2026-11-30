@@ -25,6 +25,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // The calendar is a child process; repeated launches of the primary app must
   // not create competing writers for the same local document.
   const bool calendar = !command_line_arguments.empty() && command_line_arguments[0] == "--calendar";
+  // Use the established Windows renderer, including its software fallback when GPU setup fails.
+  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
   HANDLE singleton = nullptr;
   if (!calendar) {
     singleton = CreateMutexW(nullptr, FALSE, L"Local\\NeedTODO.Flutter.Main");

@@ -111,6 +111,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  KillTimer(GetHandle(), kEmbedWatchdog);
   SetTrayEnabled(false);
   SetDesktopEmbedded(false);
   platform_channel_.reset();
@@ -167,7 +168,10 @@ void FlutterWindow::RefreshContent() {
   const int width = rect.right - rect.left, height = rect.bottom - rect.top;
   if (width <= 0 || height <= 0) return;
   const HWND view = flutter_controller_->view()->GetNativeWindow();
-  SetWindowPos(view, nullptr, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+  RECT current{}; GetClientRect(view, &current);
+  if (current.right != width || current.bottom != height) {
+    SetWindowPos(view, nullptr, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+  }
   RedrawWindow(view, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
   flutter_controller_->ForceRedraw();
 }
@@ -175,7 +179,10 @@ void FlutterWindow::RefreshContent() {
 bool FlutterWindow::SetDesktopEmbedded(bool enabled) {
   HWND hwnd = GetHandle();
   if (!hwnd || !IsWindow(hwnd)) return !enabled;
-  if (!enabled) pending_embed_ = false;
+  if (!enabled) {
+    pending_embed_ = false; awaiting_embed_frame_ = false;
+    ++embed_generation_; KillTimer(hwnd, kEmbedWatchdog);
+  }
   if (enabled && !first_frame_presented_) { pending_embed_ = true; return true; }
   if (embedding_transition_) return false;
   if (enabled && desktop_parent_ && IsWindow(desktop_parent_) && GetParent(hwnd) == desktop_parent_) return true;
@@ -210,6 +217,11 @@ bool FlutterWindow::SetDesktopEmbedded(bool enabled) {
     }
   }
   if (!host) { embedding_transition_ = false; return false; }
+  // Changing the thread context does not change either HWND's DPI mode.
+  // Cross-process SetParent with mismatched modes may reset the child process DPI.
+  if (!AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(hwnd), GetWindowDpiAwarenessContext(host))) {
+    embedding_transition_ = false; return false;
+  }
   GetWindowRect(hwnd, &desktop_bounds_);
   original_style_ = GetWindowLongPtr(hwnd, GWL_STYLE);
   original_ex_style_ = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
@@ -217,9 +229,7 @@ bool FlutterWindow::SetDesktopEmbedded(bool enabled) {
   // Win32 requires WS_CHILD before SetParent; keep physical screen geometry.
   SetWindowLongPtr(hwnd, GWL_STYLE, (original_style_ & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME)) | WS_CHILD | WS_VISIBLE);
   SetWindowLongPtr(hwnd, GWL_EXSTYLE, (original_ex_style_ & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW);
-  const auto previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(host));
   SetLastError(0); SetParent(hwnd, host); const auto error = GetLastError();
-  SetThreadDpiAwarenessContext(previous);
   if (error || GetParent(hwnd) != host) {
     restore(); embedding_transition_ = false; return false;
   }
@@ -229,6 +239,12 @@ bool FlutterWindow::SetDesktopEmbedded(bool enabled) {
   SetWindowPos(hwnd, HWND_TOP, point.x, point.y,
       desktop_bounds_.right-desktop_bounds_.left, desktop_bounds_.bottom-desktop_bounds_.top,
       SWP_FRAMECHANGED|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+  awaiting_embed_frame_ = true;
+  const auto generation = ++embed_generation_;
+  flutter_controller_->engine()->SetNextFrameCallback([hwnd, generation]() {
+    PostMessage(hwnd, kEmbeddedFrame, generation, 0);
+  });
+  SetTimer(hwnd, kEmbedWatchdog, 3000, nullptr);
   RefreshContent();
   embedding_transition_ = false;
   return true;
@@ -238,6 +254,21 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == kEmbeddedFrame) {
+    if (awaiting_embed_frame_ && wparam == embed_generation_) {
+      awaiting_embed_frame_ = false; KillTimer(hwnd, kEmbedWatchdog);
+      if (platform_channel_) platform_channel_->InvokeMethod("desktopEmbedReady", nullptr);
+    }
+    return 0;
+  }
+  if (message == WM_TIMER && wparam == kEmbedWatchdog) {
+    KillTimer(hwnd, kEmbedWatchdog);
+    if (awaiting_embed_frame_ && IsWindowVisible(hwnd)) {
+      SetDesktopEmbedded(false);
+      if (platform_channel_) platform_channel_->InvokeMethod("desktopEmbedFailed", nullptr);
+    }
+    return 0;
+  }
   if (message == kEmbedAfterFrame) {
     if (pending_embed_) {
       pending_embed_ = false;

@@ -39,6 +39,10 @@ class FlutterWindow : public Win32Window {
   bool embedding_transition_ = false;
   bool first_frame_presented_ = false, pending_embed_ = false;
   static constexpr UINT kEmbedAfterFrame = WM_APP + 43;
+  static constexpr UINT kEmbeddedFrame = WM_APP + 44;
+  static constexpr UINT_PTR kEmbedWatchdog = 71;
+  UINT_PTR embed_generation_ = 0;
+  bool awaiting_embed_frame_ = false;
   void RefreshContent();
   bool SetDesktopEmbedded(bool enabled);
   bool tray_enabled_ = false;

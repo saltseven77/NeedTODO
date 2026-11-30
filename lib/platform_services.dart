@@ -586,6 +586,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
       busy = false,
       maximized = false;
   bool _editing = false;
+  bool _renderRecovery = false;
   bool _hideFirstFrame = false;
   String? docked;
   Timer? _saveTimer, _edgeTimer;
@@ -644,6 +645,14 @@ class DesktopController extends ChangeNotifier with WindowListener {
     if (ball != null) ball = Rect.fromLTWH(ball!.left, ball!.top, 68, 68);
     locked = saved['locked'] == true;
     embedded = calendar && (locked || saved['embedded'] == true);
+    if (calendar) {
+      final render = await storage.read('calendar-render') ?? {};
+      _renderRecovery = render['pending'] == true || render['fallback'] == true;
+      if (_renderRecovery) {
+        embedded = false;
+        locked = false;
+      }
+    }
     if (embedded) locked = true;
     await windowManager.waitUntilReadyToShow(
       WindowOptions(
@@ -1025,7 +1034,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
       await windowManager.focus();
       await persist();
       notifyListeners();
-      if (embedded) await native.invokeMethod('embed', true);
+      if (embedded) await attachCalendarSurface();
       await refreshLayout();
     } finally {
       busy = false;
@@ -1060,6 +1069,28 @@ class DesktopController extends ChangeNotifier with WindowListener {
     }
   }
 
+  Future<void> recordCalendarRender({
+    required bool pending,
+    required bool fallback,
+  }) async {
+    if (!calendar) return;
+    await storage.write('calendar-render', {
+      'pending': pending,
+      'fallback': fallback,
+      'updated': DateTime.now().toUtc().toIso8601String(),
+    });
+  }
+
+  Future<void> attachCalendarSurface() async {
+    await recordCalendarRender(pending: true, fallback: false);
+    try {
+      await native.invokeMethod('embed', true);
+    } catch (_) {
+      await recordCalendarRender(pending: false, fallback: true);
+      rethrow;
+    }
+  }
+
   Future<void> setEmbedded(bool value) async {
     if (busy) return;
     busy = true;
@@ -1070,7 +1101,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
       await native.invokeMethod('embed', false);
       await windowManager.setResizable(!value);
       await windowManager.setAlwaysOnTop(false);
-      if (!_editing && value) await native.invokeMethod('embed', true);
+      if (!_editing && value) await attachCalendarSurface();
       embedded = value;
       locked = value;
       await persist();
@@ -1079,6 +1110,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
       if (value) {
         embedded = false;
         locked = false;
+        await recordCalendarRender(pending: false, fallback: true);
         await native.invokeMethod('embed', false);
         await windowManager.setResizable(true);
         await windowManager.show();
@@ -1114,7 +1146,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
         await windowManager.focus();
       } else if (embedded) {
         try {
-          await native.invokeMethod('embed', true);
+          await attachCalendarSurface();
         } catch (_) {
           embedded = false;
           locked = false;
@@ -1198,10 +1230,15 @@ class DesktopController extends ChangeNotifier with WindowListener {
   }
 
   Future<void> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'desktopEmbedReady') {
+      guard(() => recordCalendarRender(pending: false, fallback: false));
+      return;
+    }
     if (call.method == 'desktopEmbedFailed') {
       guard(() async {
         embedded = false;
         locked = false;
+        await recordCalendarRender(pending: false, fallback: true);
         await native.invokeMethod('embed', false);
         await windowManager.setResizable(true);
         await windowManager.show();
