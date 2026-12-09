@@ -1653,7 +1653,7 @@ class CalendarWorkspace extends StatelessWidget {
                                   t.date == key,
                             )
                             .toList()
-                          ..sort(compareTaskTime);
+                          ..sort(compareTaskList);
                 final holiday = calendarDays[key];
                 final previousHoliday =
                     calendarDays[dayKey(
