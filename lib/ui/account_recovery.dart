@@ -1,3 +1,5 @@
+import '../user_message.dart';
+
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
@@ -43,7 +45,7 @@ class _AccountRecoveryPageState extends State<AccountRecoveryPage> {
       timer = Timer.periodic(const Duration(seconds: 3), (_) => poll());
     } catch (e) {
       if (mounted) {
-        setState(() => error = e.toString().replaceFirst('Exception: ', ''));
+        setState(() => error = userMessage(e));
       }
     } finally {
       if (mounted) setState(() => busy = false);
@@ -75,7 +77,7 @@ class _AccountRecoveryPageState extends State<AccountRecoveryPage> {
         timer?.cancel();
         setState(() {
           ticket = null;
-          error = e.toString().replaceFirst('Exception: ', '');
+          error = userMessage(e);
         });
       }
     } finally {

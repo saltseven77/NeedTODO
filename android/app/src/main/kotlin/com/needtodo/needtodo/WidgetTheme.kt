@@ -34,9 +34,13 @@ object WidgetTheme {
         return PendingIntent.getActivity(context,id,intent,PendingIntent.FLAG_UPDATE_CURRENT or mutable)
     }
     fun background(view: RemoteViews, imageId: Int, theme: JSONObject, width: Int, height: Int) {
+        // Bound only the background raster; launcher dimensions remain unchanged.
+        val rasterScale = minOf(1f, 320f / maxOf(width, height))
+        val width = (width * rasterScale).toInt().coerceAtLeast(1)
+        val height = (height * rasterScale).toInt().coerceAtLeast(1)
         val surface = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(surface)
-        val radius = theme.optDouble("radius", 12.0).toFloat().coerceIn(0f, 48f)
+        val radius = (theme.optDouble("radius", 12.0).toFloat() * rasterScale).coerceIn(0f, 48f)
         val rect = RectF(0f, 0f, width.toFloat(), height.toFloat())
         canvas.clipPath(Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) })
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -48,7 +52,11 @@ object WidgetTheme {
             val data = theme.optString("background")
             if (data.startsWith("data:image/")) {
                 val bytes = Base64.decode(data.substringAfter(','), Base64.DEFAULT)
-                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val decode = BitmapFactory.Options().apply { inSampleSize = 1 }
+                while (bounds.outWidth / decode.inSampleSize > width * 2 || bounds.outHeight / decode.inSampleSize > height * 2) decode.inSampleSize *= 2
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decode)
                 if (bitmap != null) {
                     val scale = maxOf(width.toFloat()/bitmap.width, height.toFloat()/bitmap.height)
                     val w = bitmap.width*scale; val h = bitmap.height*scale

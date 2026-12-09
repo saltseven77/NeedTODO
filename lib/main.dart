@@ -75,6 +75,7 @@ Future<void> main(List<String> args) async {
         : null,
     peerToken: secondary ? args[2] : '',
   );
+  store.onDiagnostic = (e) => unawaited(log(e, null));
   DesktopController? desktop;
   PlatformServices? services;
   try {
@@ -127,16 +128,13 @@ Future<void> main(List<String> args) async {
           .then((_) => store.clearNotificationError())
           .catchError((Object e) {
             unawaited(log(e, null));
-            store.setError('系统通知更新失败；程序运行时仍会弹出提醒');
           });
     };
     services?.onError = (e) {
       unawaited(log(e, null));
-      store.setError('提醒显示失败，请检查后重试');
     };
     services?.onWidgetError = (e) {
       unawaited(log(e, null));
-      store.setError('桌面小组件更新失败，请重新添加');
     };
     store.onReminderTest = services?.testReminder;
     // Read-only migration of the old desktop format into the new local workspace.

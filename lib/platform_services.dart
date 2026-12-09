@@ -105,7 +105,11 @@ class PlatformServices {
       [];
   void _arm() {
     _dueTimer?.cancel();
-    if (_onReminder == null || (!Platform.isWindows && !_foreground)) return;
+    if (isAndroid ||
+        _onReminder == null ||
+        (!Platform.isWindows && !_foreground)) {
+      return;
+    }
     final waiting = _waiting()
       ..sort((a, b) => a.reminder!.compareTo(b.reminder!));
     if (waiting.isEmpty) return;
@@ -360,38 +364,45 @@ class PlatformServices {
     );
   }
 
+  Future<void> publishWidget(
+    Document snapshot, {
+    Appearance? widgetAppearance,
+  }) async {
+    final widgetTheme = widgetAppearance?.clone();
+    if (isAndroid || Platform.isIOS) {
+      try {
+        await native.invokeMethod(
+          'widgetUpdate',
+          jsonEncode({
+            'calendar': snapshot.calendar.toJson(),
+            'widgetAppearance': widgetTheme?.toJson(),
+            'tasks': snapshot.tasks
+                .where((t) => !t.deleted && !t.done && t.scope == 'day')
+                .map(
+                  (t) => {
+                    'id': t.id,
+                    'title': t.title,
+                    'date': t.date,
+                    'scope': t.scope,
+                    'startMinute': t.startMinute,
+                    'endMinute': t.endMinute,
+                  },
+                )
+                .toList(),
+          }),
+        );
+      } catch (e) {
+        onWidgetError?.call(e);
+      }
+    }
+  }
+
   Future<void> publish(Document d, {Appearance? widgetAppearance}) {
     final snapshot = d.clone();
     _latest = snapshot;
     _arm();
-    final widgetTheme = widgetAppearance?.clone();
     final op = _queue.then((_) async {
-      if (isAndroid || Platform.isIOS) {
-        try {
-          await native.invokeMethod(
-            'widgetUpdate',
-            jsonEncode({
-              'calendar': snapshot.calendar.toJson(),
-              'widgetAppearance': widgetTheme?.toJson(),
-              'tasks': snapshot.tasks
-                  .where((t) => !t.deleted && !t.done && t.scope == 'day')
-                  .map(
-                    (t) => {
-                      'id': t.id,
-                      'title': t.title,
-                      'date': t.date,
-                      'scope': t.scope,
-                      'startMinute': t.startMinute,
-                      'endMinute': t.endMinute,
-                    },
-                  )
-                  .toList(),
-            }),
-          );
-        } catch (e) {
-          onWidgetError?.call(e);
-        }
-      }
+      await publishWidget(snapshot, widgetAppearance: widgetAppearance);
       if (!initialized) await initialize();
       final future =
           snapshot.tasks
@@ -407,7 +418,7 @@ class PlatformServices {
       // IDs are deterministic across process restarts, and collision-resolved.
       final ids = <int>{reminderTestId};
       final schedules = <int, Todo>{};
-      for (final t in future.take(60)) {
+      for (final t in (isAndroid ? future : future.take(60))) {
         var id = t.id.codeUnits.fold(
           17,
           (int n, int c) => (n * 31 + c) & 0x7fffffff,

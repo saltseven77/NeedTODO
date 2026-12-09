@@ -1,3 +1,5 @@
+import 'user_message.dart';
+
 import 'dart:async';
 import 'dart:io';
 
@@ -81,7 +83,7 @@ class _LoginPageState extends State<LoginPage> {
       await fn();
     } catch (e) {
       if (mounted) {
-        setState(() => error = e.toString().replaceFirst('Exception: ', ''));
+        setState(() => error = userMessage(e));
       }
     } finally {
       if (mounted) setState(() => busy = false);
@@ -509,9 +511,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       await fn();
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(userMessage(e))));
       }
     }
   }
@@ -1262,7 +1263,7 @@ class TaskList extends StatelessWidget {
     final p = appearance.palette,
         ordered = [...tasks]
           ..sort((a, b) {
-            final order = compareTaskTime(a, b, byDate: showDates);
+            final order = compareTaskList(a, b, byDate: showDates);
             return order == 0
                 ? tasks.indexOf(a).compareTo(tasks.indexOf(b))
                 : order;

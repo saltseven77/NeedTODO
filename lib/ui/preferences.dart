@@ -1,3 +1,5 @@
+import '../user_message.dart';
+
 import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
@@ -125,8 +127,8 @@ class _SettingsViewState extends State<SettingsView> {
       'profiles': {},
       'widgets': widgetDraft.toJson(),
     });
-    await widget.services?.publish(
-      widget.store.document,
+    await widget.services?.publishWidget(
+      widget.store.serviceDocument(),
       widgetAppearance: widget.store.widgetAppearance,
     );
     final accepted = await native.invokeMethod<bool>('widgetPin', kind);
@@ -181,7 +183,7 @@ class _SettingsViewState extends State<SettingsView> {
       await fn();
     } catch (e) {
       if (mounted) {
-        setState(() => error = e.toString().replaceFirst('Exception: ', ''));
+        setState(() => error = userMessage(e));
       }
     } finally {
       if (mounted) setState(() => busy = false);

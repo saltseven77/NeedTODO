@@ -1,3 +1,5 @@
+import 'user_message.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -400,8 +402,11 @@ class AppStore extends ChangeNotifier {
     }
   }
 
+  void Function(Object)? onDiagnostic;
+
   void setError(Object e) {
-    final message = e.toString().replaceFirst('Exception: ', '');
+    onDiagnostic?.call(e);
+    final message = userMessage(e);
     if (error == message) return;
     error = message;
     notifyListeners();
@@ -660,6 +665,9 @@ class AppStore extends ChangeNotifier {
           continue;
         }
         break;
+      } on HandshakeException catch (e) {
+        onDiagnostic?.call(e);
+        throw Exception('安全连接暂时无法建立，请稍后重试；本机数据已保留');
       } on http.ClientException {
         if (!retryable || attempt == 2) throw Exception('网络连接中断，请稍后重试；本机数据已保留');
       } on SocketException {
