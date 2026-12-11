@@ -1100,7 +1100,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
     await storage.write('calendar-render', {
       'pending': pending,
       'fallback': fallback,
-      if (reason != null) 'reason': reason,
+      'reason': ?reason,
       'updated': DateTime.now().toUtc().toIso8601String(),
     });
   }
