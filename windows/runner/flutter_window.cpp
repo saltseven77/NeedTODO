@@ -23,8 +23,8 @@ CalendarPixels CheckCalendarPixels(HWND window) {
   if (!screen) return CalendarPixels::kUnavailable;
   int samples = 0;
   bool has_color = false;
-  for (int y : {2, 9, 23, 38, 53, 68, 83, 95}) {
-    for (int x : {3, 9, 20, 40, 60, 80, 91, 97}) {
+  for (int y : {4, 12, 24, 38, 53, 68, 82, 92}) {
+    for (int x : {6, 12, 25, 40, 60, 75, 88, 94}) {
       POINT point{client.right * x / 100, client.bottom * y / 100};
       if (!ClientToScreen(window, &point)) continue;
       const HWND hit = WindowFromPoint(point);
@@ -303,6 +303,10 @@ void FlutterWindow::CheckEmbeddedCalendar() {
   const HWND window = GetHandle();
   // Check again after the desktop is exposed. A hidden window can't provide
   // meaningful pixel evidence and must not be restored over another app.
+  if (!desktop_parent_) {
+    KillTimer(window, kEmbedWatchdog);
+    return;
+  }
   if (!IsWindowVisible(window)) {
     black_samples_ = 0;
     return;
@@ -322,8 +326,10 @@ void FlutterWindow::CheckEmbeddedCalendar() {
       return;
     case CalendarPixels::kUnavailable:
       black_samples_ = 0;
-      if (embed_checks_ < 15) return;
-      break;
+      // A background window is common. Check at a lower rate and leave the
+      // restart marker pending until the desktop is actually exposed.
+      if (embed_checks_ == 5) SetTimer(window, kEmbedWatchdog, 2000, nullptr);
+      return;
     case CalendarPixels::kHasColor:
       break;
   }
