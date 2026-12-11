@@ -61,7 +61,7 @@ class _FloatingNoteState extends State<FloatingNote> {
   @override
   Widget build(BuildContext context) {
     final d = widget.desktop, p = widget.appearance.palette;
-    final tasks = [...widget.tasks]..sort(compareTaskTime);
+    final tasks = [...widget.tasks]..sort(compareTaskList);
     return MouseRegion(
       onEnter: (_) => show(true),
       onExit: (_) => show(false),

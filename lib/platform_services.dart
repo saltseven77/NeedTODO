@@ -105,7 +105,11 @@ class PlatformServices {
       [];
   void _arm() {
     _dueTimer?.cancel();
-    if (_onReminder == null || (!Platform.isWindows && !_foreground)) return;
+    if (isAndroid ||
+        _onReminder == null ||
+        (!Platform.isWindows && !_foreground)) {
+      return;
+    }
     final waiting = _waiting()
       ..sort((a, b) => a.reminder!.compareTo(b.reminder!));
     if (waiting.isEmpty) return;
@@ -360,38 +364,45 @@ class PlatformServices {
     );
   }
 
+  Future<void> publishWidget(
+    Document snapshot, {
+    Appearance? widgetAppearance,
+  }) async {
+    final widgetTheme = widgetAppearance?.clone();
+    if (isAndroid || Platform.isIOS) {
+      try {
+        await native.invokeMethod(
+          'widgetUpdate',
+          jsonEncode({
+            'calendar': snapshot.calendar.toJson(),
+            'widgetAppearance': widgetTheme?.toJson(),
+            'tasks': snapshot.tasks
+                .where((t) => !t.deleted && !t.done && t.scope == 'day')
+                .map(
+                  (t) => {
+                    'id': t.id,
+                    'title': t.title,
+                    'date': t.date,
+                    'scope': t.scope,
+                    'startMinute': t.startMinute,
+                    'endMinute': t.endMinute,
+                  },
+                )
+                .toList(),
+          }),
+        );
+      } catch (e) {
+        onWidgetError?.call(e);
+      }
+    }
+  }
+
   Future<void> publish(Document d, {Appearance? widgetAppearance}) {
     final snapshot = d.clone();
     _latest = snapshot;
     _arm();
-    final widgetTheme = widgetAppearance?.clone();
     final op = _queue.then((_) async {
-      if (isAndroid || Platform.isIOS) {
-        try {
-          await native.invokeMethod(
-            'widgetUpdate',
-            jsonEncode({
-              'calendar': snapshot.calendar.toJson(),
-              'widgetAppearance': widgetTheme?.toJson(),
-              'tasks': snapshot.tasks
-                  .where((t) => !t.deleted && !t.done && t.scope == 'day')
-                  .map(
-                    (t) => {
-                      'id': t.id,
-                      'title': t.title,
-                      'date': t.date,
-                      'scope': t.scope,
-                      'startMinute': t.startMinute,
-                      'endMinute': t.endMinute,
-                    },
-                  )
-                  .toList(),
-            }),
-          );
-        } catch (e) {
-          onWidgetError?.call(e);
-        }
-      }
+      await publishWidget(snapshot, widgetAppearance: widgetAppearance);
       if (!initialized) await initialize();
       final future =
           snapshot.tasks
@@ -407,7 +418,7 @@ class PlatformServices {
       // IDs are deterministic across process restarts, and collision-resolved.
       final ids = <int>{reminderTestId};
       final schedules = <int, Todo>{};
-      for (final t in future.take(60)) {
+      for (final t in (isAndroid ? future : future.take(60))) {
         var id = t.id.codeUnits.fold(
           17,
           (int n, int c) => (n * 31 + c) & 0x7fffffff,
@@ -586,12 +597,12 @@ class DesktopController extends ChangeNotifier with WindowListener {
       busy = false,
       maximized = false;
   bool _editing = false;
-  bool _renderRecovery = false;
   bool _hideFirstFrame = false;
   String? docked;
   Timer? _saveTimer, _edgeTimer;
   Future<void> Function()? onClose;
   Future<void> Function()? onOpenCalendar;
+  Future<void> Function()? onRecoverCalendar;
   bool trayReady = false, _quitting = false;
   void Function(Object)? onError;
   DesktopController(this.storage, {required this.calendar});
@@ -635,7 +646,10 @@ class DesktopController extends ChangeNotifier with WindowListener {
     );
   }
 
-  Future<void> initialize({bool showWindow = true}) async {
+  Future<void> initialize({
+    bool showWindow = true,
+    bool recoverCalendar = false,
+  }) async {
     await windowManager.ensureInitialized();
     _hideFirstFrame = !showWindow;
     if (_hideFirstFrame) await windowManager.setOpacity(0);
@@ -647,10 +661,18 @@ class DesktopController extends ChangeNotifier with WindowListener {
     embedded = calendar && (locked || saved['embedded'] == true);
     if (calendar) {
       final render = await storage.read('calendar-render') ?? {};
-      _renderRecovery = render['pending'] == true || render['fallback'] == true;
-      if (_renderRecovery) {
+      if (recoverCalendar ||
+          render['pending'] == true ||
+          render['fallback'] == true) {
         embedded = false;
         locked = false;
+      }
+      if (recoverCalendar) {
+        await recordCalendarRender(
+          pending: false,
+          fallback: true,
+          reason: 'open-normal-window',
+        );
       }
     }
     if (embedded) locked = true;
@@ -1034,7 +1056,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
       await windowManager.focus();
       await persist();
       notifyListeners();
-      if (embedded) await attachCalendarSurface();
+      if (embedded) await reattachCalendarSurface();
       await refreshLayout();
     } finally {
       busy = false;
@@ -1072,11 +1094,13 @@ class DesktopController extends ChangeNotifier with WindowListener {
   Future<void> recordCalendarRender({
     required bool pending,
     required bool fallback,
+    String? reason,
   }) async {
     if (!calendar) return;
     await storage.write('calendar-render', {
       'pending': pending,
       'fallback': fallback,
+      'reason': ?reason,
       'updated': DateTime.now().toUtc().toIso8601String(),
     });
   }
@@ -1088,6 +1112,27 @@ class DesktopController extends ChangeNotifier with WindowListener {
     } catch (_) {
       await recordCalendarRender(pending: false, fallback: true);
       rethrow;
+    }
+  }
+
+  Future<void> restoreCalendarWindow(String reason) async {
+    embedded = false;
+    locked = false;
+    await native.invokeMethod('embed', false);
+    await windowManager.setResizable(true);
+    await windowManager.setSkipTaskbar(false);
+    await windowManager.show();
+    await refreshLayout();
+    notifyListeners();
+    await recordCalendarRender(pending: false, fallback: true, reason: reason);
+    await persist();
+  }
+
+  Future<void> reattachCalendarSurface() async {
+    try {
+      await attachCalendarSurface();
+    } on PlatformException {
+      await restoreCalendarWindow('desktop-attach-failed');
     }
   }
 
@@ -1108,14 +1153,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
       notifyListeners();
     } catch (_) {
       if (value) {
-        embedded = false;
-        locked = false;
-        await recordCalendarRender(pending: false, fallback: true);
-        await native.invokeMethod('embed', false);
-        await windowManager.setResizable(true);
-        await windowManager.show();
-        await refreshLayout();
-        await persist();
+        await restoreCalendarWindow('desktop-attach-failed');
       } else {
         embedded = previous;
         locked = previousLock;
@@ -1145,17 +1183,7 @@ class DesktopController extends ChangeNotifier with WindowListener {
         await windowManager.show();
         await windowManager.focus();
       } else if (embedded) {
-        try {
-          await attachCalendarSurface();
-        } catch (_) {
-          embedded = false;
-          locked = false;
-          await windowManager.setResizable(true);
-          await persist();
-          await windowManager.show();
-          await refreshLayout();
-          notifyListeners();
-        }
+        await reattachCalendarSurface();
       }
     } finally {
       busy = false;
@@ -1235,17 +1263,12 @@ class DesktopController extends ChangeNotifier with WindowListener {
       return;
     }
     if (call.method == 'desktopEmbedFailed') {
-      guard(() async {
-        embedded = false;
-        locked = false;
-        await recordCalendarRender(pending: false, fallback: true);
-        await native.invokeMethod('embed', false);
-        await windowManager.setResizable(true);
-        await windowManager.show();
-        await refreshLayout();
-        await persist();
-        notifyListeners();
-      });
+      final reason = call.arguments;
+      guard(
+        () => restoreCalendarWindow(
+          reason is String ? reason : 'desktop-attach-failed',
+        ),
+      );
       return;
     }
     if (call.method != 'trayAction') return;
@@ -1262,6 +1285,8 @@ class DesktopController extends ChangeNotifier with WindowListener {
           await quit();
         case 5:
           await hideToTray();
+        case 6:
+          await onRecoverCalendar?.call();
       }
     });
   }

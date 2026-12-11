@@ -514,6 +514,11 @@ List<Todo> courseSchedule(
 String minuteLabel(int minute) =>
     '${(minute ~/ 60).toString().padLeft(2, '0')}:${(minute % 60).toString().padLeft(2, '0')}';
 
+int compareTaskList(Todo a, Todo b, {bool byDate = false}) {
+  if (a.done != b.done) return a.done ? 1 : -1;
+  return compareTaskTime(a, b, byDate: byDate);
+}
+
 int compareTaskTime(Todo a, Todo b, {bool byDate = false}) {
   if (byDate) {
     final date = a.date.compareTo(b.date);

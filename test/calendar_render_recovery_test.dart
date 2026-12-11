@@ -45,6 +45,21 @@ void main() {
       },
     );
   }
+  test(
+    'ordinary-window entry overrides a previously confirmed desktop lock',
+    () async {
+      final s = MemoryStorage();
+      await s.write('window-calendar', {'locked': true, 'embedded': true});
+      await s.write('calendar-render', {'pending': false, 'fallback': false});
+      final d = TestCalendar(s);
+      await d.initialize(recoverCalendar: true);
+      expect(d.embedded, false);
+      expect(d.locked, false);
+      expect(s.values['calendar-render']?['fallback'], true);
+      await d.close();
+      d.dispose();
+    },
+  );
   test('attachment marker is durable before native attach and stays pending until render confirmation', () async {
     final s = MemoryStorage();
     final d = TestCalendar(s);
