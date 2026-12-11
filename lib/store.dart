@@ -916,18 +916,19 @@ class AppStore extends ChangeNotifier {
   Future<Map<String, dynamic>> recoveryStatus(String ticket) =>
       request('POST', '/v2/github/recovery-status', {'ticket': ticket});
 
-  Future<void> openCalendar() async {
+  Future<void> openCalendar({bool recover = false}) async {
     if (!Platform.isWindows || !entered || _openingCalendar) return;
     _openingCalendar = true;
     try {
-      if (_calendar != null) {
-        bool alive = true;
-        if ((_calendarStarted?.elapsed.inSeconds ?? 10) >= 10) {
+      final existing = _calendar;
+      if (existing != null) {
+        bool alive = !recover;
+        if (alive && (_calendarStarted?.elapsed.inSeconds ?? 10) >= 10) {
           try {
             alive =
                 await native.invokeMethod<bool>(
                   'calendarAlive',
-                  _calendar!.pid,
+                  existing.pid,
                 ) ??
                 true;
           } on MissingPluginException {
@@ -938,8 +939,10 @@ class AppStore extends ChangeNotifier {
           calendarOpenSignal++;
           return;
         }
-        _calendar?.kill();
+        existing.kill();
+        await existing.exitCode.timeout(const Duration(seconds: 2));
         _calendar = null;
+        recover = true;
       }
       _ipc ??= await HttpServer.bind(InternetAddress.loopbackIPv4, 0)
         ..listen(_handlePeer);
@@ -947,6 +950,7 @@ class AppStore extends ChangeNotifier {
         '--calendar',
         '${_ipc!.port}',
         _ipcToken,
+        if (recover) '--calendar-safe',
       ]);
       _calendarStarted = Stopwatch()..start();
       final child = _calendar!;

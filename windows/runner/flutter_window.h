@@ -43,6 +43,10 @@ class FlutterWindow : public Win32Window {
   static constexpr UINT_PTR kEmbedWatchdog = 71;
   UINT_PTR embed_generation_ = 0;
   bool awaiting_embed_frame_ = false;
+  int embed_checks_ = 0;
+  int black_samples_ = 0;
+  void CheckEmbeddedCalendar();
+  void ReportEmbedFailure(const char* reason);
   void RefreshContent();
   bool SetDesktopEmbedded(bool enabled);
   bool tray_enabled_ = false;

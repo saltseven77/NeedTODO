@@ -81,7 +81,10 @@ Future<void> main(List<String> args) async {
   try {
     if (Platform.isWindows) {
       desktop = DesktopController(storage, calendar: secondary);
-      await desktop.initialize(showWindow: !calendarOnly);
+      await desktop.initialize(
+        showWindow: !calendarOnly,
+        recoverCalendar: secondary && args.contains('--calendar-safe'),
+      );
       desktop.onError = store.setError;
       desktop.onClose = () async {
         await store.shutdown();
@@ -93,6 +96,13 @@ Future<void> main(List<String> args) async {
         desktop.onOpenCalendar = () async {
           if (store.entered) {
             await store.openCalendar();
+          } else {
+            await desktop!.expand();
+          }
+        };
+        desktop.onRecoverCalendar = () async {
+          if (store.entered) {
+            await store.openCalendar(recover: true);
           } else {
             await desktop!.expand();
           }

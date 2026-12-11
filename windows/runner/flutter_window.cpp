@@ -10,6 +10,37 @@
 
 namespace {
 constexpr UINT kTrayMessage = WM_APP + 41;
+
+// Inspect only exposed points belonging to the calendar. A covered window,
+// another virtual desktop, or an unavailable screen DC is inconclusive.
+enum class CalendarPixels { kUnavailable, kBlack, kHasColor };
+CalendarPixels CheckCalendarPixels(HWND window) {
+  RECT client{};
+  if (!GetClientRect(window, &client) || client.right < 100 || client.bottom < 100) {
+    return CalendarPixels::kUnavailable;
+  }
+  const HDC screen = GetDC(nullptr);
+  if (!screen) return CalendarPixels::kUnavailable;
+  int samples = 0;
+  bool has_color = false;
+  for (int y : {2, 9, 23, 38, 53, 68, 83, 95}) {
+    for (int x : {3, 9, 20, 40, 60, 80, 91, 97}) {
+      POINT point{client.right * x / 100, client.bottom * y / 100};
+      if (!ClientToScreen(window, &point)) continue;
+      const HWND hit = WindowFromPoint(point);
+      if (hit != window && !IsChild(window, hit)) continue;
+      const COLORREF pixel = GetPixel(screen, point.x, point.y);
+      if (pixel == CLR_INVALID) continue;
+      ++samples;
+      if (pixel != RGB(0, 0, 0)) has_color = true;
+    }
+  }
+  ReleaseDC(nullptr, screen);
+  if (has_color) return CalendarPixels::kHasColor;
+  // Require broad coverage so an ordinary black theme or a partially covered
+  // calendar doesn't cause a fallback based on a handful of background pixels.
+  return samples >= 56 ? CalendarPixels::kBlack : CalendarPixels::kUnavailable;
+}
 }
 
 #include "flutter/generated_plugin_registrant.h"
@@ -77,7 +108,10 @@ bool FlutterWindow::OnCreate() {
       const auto inspect = [](HWND hwnd, LPARAM value) -> BOOL {
         auto* search = reinterpret_cast<Search*>(value); DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
         wchar_t name[128]{}; GetClassName(hwnd, name, 128);
-        if (pid == search->pid && wcscmp(name, L"FLUTTER_RUNNER_WIN32_WINDOW") == 0) search->found = true;
+        if (pid == search->pid && wcscmp(name, L"FLUTTER_RUNNER_WIN32_WINDOW") == 0) {
+          search->found = SendMessageTimeout(hwnd, WM_NULL, 0, 0,
+              SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 350, nullptr) != 0;
+        }
         return TRUE;
       };
       struct Walk { Search* search; WNDENUMPROC inspect; } walk{&search, inspect};
@@ -147,6 +181,7 @@ void FlutterWindow::ShowTrayMenu() {
   if (!menu) return;
   AppendMenu(menu, MF_STRING, 1, L"打开清单");
   AppendMenu(menu, MF_STRING, 2, L"桌面月历");
+  AppendMenu(menu, MF_STRING, 6, L"在普通窗口打开月历");
   AppendMenu(menu, MF_STRING, 3, L"悬浮球");
   AppendMenu(menu, MF_STRING, 5, L"关闭悬浮球");
   AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
@@ -216,7 +251,11 @@ bool FlutterWindow::SetDesktopEmbedded(bool enabled) {
       if (valid_host(worker)) { host = worker; break; }
     }
   }
-  if (!host) { embedding_transition_ = false; return false; }
+  if (!host || !SendMessageTimeout(host, WM_NULL, 0, 0,
+      SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 350, nullptr)) {
+    embedding_transition_ = false;
+    return false;
+  }
   // Changing the thread context does not change either HWND's DPI mode.
   // Cross-process SetParent with mismatched modes may reset the child process DPI.
   if (!AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(hwnd), GetWindowDpiAwarenessContext(host))) {
@@ -240,14 +279,56 @@ bool FlutterWindow::SetDesktopEmbedded(bool enabled) {
       desktop_bounds_.right-desktop_bounds_.left, desktop_bounds_.bottom-desktop_bounds_.top,
       SWP_FRAMECHANGED|SWP_NOACTIVATE|SWP_SHOWWINDOW);
   awaiting_embed_frame_ = true;
+  embed_checks_ = 0;
+  black_samples_ = 0;
   const auto generation = ++embed_generation_;
   flutter_controller_->engine()->SetNextFrameCallback([hwnd, generation]() {
     PostMessage(hwnd, kEmbeddedFrame, generation, 0);
   });
-  SetTimer(hwnd, kEmbedWatchdog, 3000, nullptr);
+  SetTimer(hwnd, kEmbedWatchdog, 800, nullptr);
   RefreshContent();
   embedding_transition_ = false;
   return true;
+}
+
+void FlutterWindow::ReportEmbedFailure(const char* reason) {
+  SetDesktopEmbedded(false);
+  if (platform_channel_) {
+    platform_channel_->InvokeMethod("desktopEmbedFailed",
+        std::make_unique<flutter::EncodableValue>(std::string(reason)));
+  }
+}
+
+void FlutterWindow::CheckEmbeddedCalendar() {
+  const HWND window = GetHandle();
+  // Check again after the desktop is exposed. A hidden window can't provide
+  // meaningful pixel evidence and must not be restored over another app.
+  if (!IsWindowVisible(window)) {
+    black_samples_ = 0;
+    return;
+  }
+  if (GetParent(window) != desktop_parent_ || !IsWindow(desktop_parent_)) {
+    ReportEmbedFailure("desktop-host-lost");
+    return;
+  }
+  ++embed_checks_;
+  if (awaiting_embed_frame_) {
+    if (embed_checks_ >= 5) ReportEmbedFailure("no-frame");
+    return;
+  }
+  switch (CheckCalendarPixels(window)) {
+    case CalendarPixels::kBlack:
+      if (++black_samples_ >= 3) ReportEmbedFailure("black-after-frame");
+      return;
+    case CalendarPixels::kUnavailable:
+      black_samples_ = 0;
+      if (embed_checks_ < 15) return;
+      break;
+    case CalendarPixels::kHasColor:
+      break;
+  }
+  KillTimer(window, kEmbedWatchdog);
+  if (platform_channel_) platform_channel_->InvokeMethod("desktopEmbedReady", nullptr);
 }
 
 LRESULT
@@ -256,17 +337,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   if (message == kEmbeddedFrame) {
     if (awaiting_embed_frame_ && wparam == embed_generation_) {
-      awaiting_embed_frame_ = false; KillTimer(hwnd, kEmbedWatchdog);
-      if (platform_channel_) platform_channel_->InvokeMethod("desktopEmbedReady", nullptr);
+      awaiting_embed_frame_ = false;
     }
     return 0;
   }
   if (message == WM_TIMER && wparam == kEmbedWatchdog) {
-    KillTimer(hwnd, kEmbedWatchdog);
-    if (awaiting_embed_frame_ && IsWindowVisible(hwnd)) {
-      SetDesktopEmbedded(false);
-      if (platform_channel_) platform_channel_->InvokeMethod("desktopEmbedFailed", nullptr);
-    }
+    CheckEmbeddedCalendar();
     return 0;
   }
   if (message == kEmbedAfterFrame) {
@@ -302,6 +378,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     auto* position = reinterpret_cast<WINDOWPOS*>(lparam);
     position->flags |= SWP_NOMOVE | SWP_NOSIZE;
   }
+  if (message == WM_NCHITTEST && desktop_parent_) return HTCLIENT;
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
