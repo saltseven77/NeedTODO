@@ -103,10 +103,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('24小时'));
     await tester.pumpAndSettle();
-    await tester.drag(
-      find.byType(SingleChildScrollView).first,
-      const Offset(0, 420),
-    );
+    expect(find.textContaining('今日记录'), findsOneWidget);
+    expect(find.text('00:00–01:00'), findsOneWidget);
+    expect(find.text('23:00–24:00'), findsOneWidget);
     await shot('timeline');
     await tester.tap(find.text('任务'));
     await tester.pumpAndSettle();

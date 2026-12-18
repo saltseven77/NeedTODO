@@ -44,6 +44,14 @@ class Todo {
   final DateTime? reminder;
   final String? courseId;
   final Color? courseColor, courseText;
+  final List<String> images;
+  final List<Todo> parts;
+  final int? sheetColor;
+  final double coverX, coverY;
+  final double? captionSize;
+  final int? captionColor;
+  // An explicit [] removes the last photo. Older clients omit the key.
+  final bool _hasImages;
   Todo({
     String? id,
     required this.title,
@@ -62,7 +70,17 @@ class Todo {
     this.startMinute,
     this.endMinute,
     this.timePeriod = '',
+    List<String>? images,
+    List<Todo> parts = const [],
+    this.sheetColor,
+    this.captionSize,
+    this.captionColor,
+    this.coverX = 0,
+    this.coverY = 0,
   }) : id = id ?? newId(),
+       _hasImages = images != null,
+       images = images == null ? const [] : List.unmodifiable(images),
+       parts = parts.isEmpty ? const [] : List.unmodifiable(parts),
        created = created ?? DateTime.now().toUtc(),
        updated = updated ?? DateTime.now().toUtc();
   Color background(Appearance a) => courseColor ?? a.taskColor(level);
@@ -79,7 +97,17 @@ class Todo {
     int? startMinute,
     int? endMinute,
     String? timePeriod,
+    List<String>? images,
+    List<Todo>? parts,
+    int? sheetColor,
+    double? captionSize,
+    int? captionColor,
+    bool resetCaption = false,
+    double? coverX,
+    double? coverY,
+    DateTime? updated,
     bool clearTime = false,
+    bool clearEnd = false,
     bool clearReminder = false,
   }) => Todo(
     id: id,
@@ -94,16 +122,48 @@ class Todo {
     done: done ?? this.done,
     deleted: deleted ?? this.deleted,
     created: created,
+    updated: updated,
+    images: images ?? (_hasImages ? this.images : null),
+    parts: parts ?? this.parts,
+    sheetColor: sheetColor ?? this.sheetColor,
+    captionSize: resetCaption ? captionSize : captionSize ?? this.captionSize,
+    captionColor: resetCaption
+        ? captionColor
+        : captionColor ?? this.captionColor,
+    coverX: coverX ?? this.coverX,
+    coverY: coverY ?? this.coverY,
     startMinute: clearTime ? null : startMinute ?? this.startMinute,
-    endMinute: clearTime ? null : endMinute ?? this.endMinute,
+    endMinute: clearTime || clearEnd ? null : endMinute ?? this.endMinute,
     timePeriod: timePeriod ?? this.timePeriod,
     reminder: clearReminder ? null : reminder ?? this.reminder,
   );
+
+  Todo retainingLocalDetails(Todo local) {
+    if (deleted || local.deleted) return this;
+    final restoreImages = !_hasImages && local.images.isNotEmpty;
+    final restoreParts = parts.isEmpty && local.parts.isNotEmpty;
+    final restoreColor = sheetColor == null && local.sheetColor != null;
+    if (!restoreImages && !restoreParts && !restoreColor) return this;
+    return copy(
+      updated: updated,
+      images: restoreImages ? local.images : null,
+      parts: restoreParts ? local.parts : null,
+      sheetColor: sheetColor ?? local.sheetColor,
+    );
+  }
+
   Map<String, dynamic> toJson() => deleted
       ? {'id': id, 'deleted': true, 'updated': updated.toIso8601String()}
       : {
           'id': id,
           if (courseId != null) 'courseId': courseId,
+          if (_hasImages) 'images': images,
+          if (sheetColor != null) 'sheetColor': sheetColor,
+          if (captionSize != null) 'captionSize': captionSize,
+          if (captionColor != null) 'captionColor': captionColor,
+          if (coverX != 0) 'coverX': coverX,
+          if (coverY != 0) 'coverY': coverY,
+          if (parts.isNotEmpty) 'parts': parts.map((t) => t.toJson()).toList(),
           'title': title,
           'date': date,
           'scope': scope,
@@ -121,8 +181,34 @@ class Todo {
   factory Todo.fromJson(Map<String, dynamic> j) {
     final date = j['date'] as String? ?? dayKey(DateTime.now());
     if (DateTime.tryParse(date) == null) throw const FormatException('日期无效');
+    final images = j['images'], parts = j['parts'];
     return Todo(
       id: j['id'],
+      captionSize: j['captionSize'] is num && (j['captionSize'] as num).isFinite
+          ? number(j['captionSize'], 13, 10, 36)
+          : null,
+      captionColor:
+          j['captionColor'] is int &&
+              (j['captionColor'] as int) >= 0 &&
+              (j['captionColor'] as int) <= 0xffffffff
+          ? (j['captionColor'] as int) | 0xff000000
+          : null,
+      coverX: number(j['coverX'], 0, -1, 1),
+      coverY: number(j['coverY'], 0, -1, 1),
+      sheetColor: j['sheetColor'] is int ? j['sheetColor'] : null,
+      images: images is List
+          ? images.whereType<String>().where(_isPhoto).toList()
+          : null,
+      parts: parts is List
+          ? parts.map((entry) {
+              final part = object(entry);
+              // Saved groups are always flat, including repeated merges.
+              if (part['parts'] != null || part['id'] is! String) {
+                throw const FormatException('合并日程的原始记录无效');
+              }
+              return Todo.fromJson(part);
+            }).toList()
+          : const [],
       courseId: j['courseId'] is String ? j['courseId'] : null,
       title: j['title'] ?? '',
       date: date,
@@ -149,6 +235,11 @@ class Todo {
       reminder: DateTime.tryParse(j['reminder'] ?? j['reminderAt'] ?? ''),
     );
   }
+
+  static bool _isPhoto(String value) =>
+      (value.startsWith('data:image/jpeg;base64,') ||
+          value.startsWith('data:image/png;base64,')) &&
+      !value.endsWith(',');
 }
 
 class Palette {

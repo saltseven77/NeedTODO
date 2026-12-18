@@ -81,7 +81,7 @@ void main() {
     },
   );
   testWidgets(
-    'today course appears automatically in daily timeline and opens course editor',
+    'today course is in plans but does not count as recorded activity',
     (tester) async {
       final now = DateTime.now(),
           store = AppStore(MemoryStorage())
@@ -96,6 +96,9 @@ void main() {
       await tester.tap(find.text('24小时'));
       await tester.pumpAndSettle();
       expect(find.byType(DayTimeline), findsOneWidget);
+      expect(find.text('自动课程'), findsNothing);
+      await tester.tap(find.text('任务'));
+      await tester.pumpAndSettle();
       expect(find.text('自动课程'), findsOneWidget);
       await tester.ensureVisible(find.text('自动课程'));
       await tester.tap(find.text('自动课程'));

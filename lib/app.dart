@@ -18,6 +18,9 @@ import 'platform_services.dart';
 import 'ui/components.dart';
 import 'ui/preferences.dart';
 import 'ui/schedule.dart';
+import 'ui/planner_fields.dart';
+import 'ui/record_editor.dart';
+import 'ui/record_font.dart';
 import 'holiday_calendar.dart';
 import 'ui/reminder_popup.dart';
 import 'ui/categories.dart';
@@ -371,6 +374,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         final task = matches.first;
         setState(() {
           selected = DateTime.tryParse(task.date) ?? today;
+          timelineOverride = false;
           scope = task.scope;
           calendar = false;
           journal = false;
@@ -544,7 +548,41 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     });
   }
 
-  Future<void> edit([Todo? task, DateTime? date]) async {
+  Future<void> editRecord(
+    Todo? record,
+    int start,
+    int end, {
+    String title = '',
+    int? color,
+    RecordFont? font,
+  }) async {
+    final day = selected;
+    await run(() async {
+      await widget.desktop?.editing(true);
+      try {
+        if (!mounted) return;
+        await showPanel<bool>(
+          context,
+          record == null ? '添加活动记录' : '编辑活动记录',
+          RecordEditor(
+            record: record,
+            date: day,
+            start: start,
+            end: end,
+            save: store.saveRecord,
+            initialTitle: title,
+            initialColor: color,
+            initialFont: font,
+          ),
+          width: 440,
+        );
+      } finally {
+        await widget.desktop?.editing(false);
+      }
+    });
+  }
+
+  Future<void> edit([Todo? task, DateTime? date, int? start, int? end]) async {
     if (task?.courseId != null) {
       final course = store.document.courses
           .where((c) => c.id == task!.courseId && !c.deleted)
@@ -582,6 +620,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
           TaskEditor(
             task: task,
             initialTitle: draftText,
+            initialStart: start,
+            initialEnd: end,
             date: date ?? selected,
             scope: calendar ? 'day' : scope,
             appearance: appearance,
@@ -813,6 +853,19 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
               Expanded(
                 child: LayoutBuilder(
                   builder: (context, c) {
+                    Widget dayViews() => CupertinoSlidingSegmentedControl<bool>(
+                      groupValue: timeline,
+                      children: const {
+                        false: Text('任务', style: TextStyle(fontSize: 11)),
+                        true: Text('24小时', style: TextStyle(fontSize: 11)),
+                      },
+                      onValueChanged: (v) {
+                        if (v != null) {
+                          setState(() => timelineOverride = v);
+                        }
+                      },
+                    );
+                    final combineViews = c.maxWidth >= 505;
                     final wide = c.maxWidth >= 760 && c.maxHeight >= 430;
                     return calendar
                         ? CalendarWorkspace(
@@ -850,9 +903,11 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                 children: [
                                   if (c.maxHeight >= 330)
                                     Padding(
-                                      padding: const EdgeInsets.symmetric(
+                                      padding: EdgeInsets.symmetric(
                                         horizontal: 20,
-                                        vertical: 12,
+                                        vertical: timeline && scope == 'day'
+                                            ? 5
+                                            : 12,
                                       ),
                                       child: SizedBox(
                                         width: double.infinity,
@@ -914,6 +969,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                           ),
                                         ),
                                         const Spacer(),
+                                        if (scope == 'day' && combineViews)
+                                          Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                            ),
+                                            child: dayViews(),
+                                          ),
                                         if (periodKey(scope, selected) !=
                                             periodKey(scope, today))
                                           TextButton(
@@ -954,22 +1016,23 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                       ],
                                     ),
                                   ),
-                                  if (scope == 'day' && c.maxHeight >= 370)
+                                  if (scope == 'day' &&
+                                      (timeline || c.maxHeight >= 370))
                                     Padding(
-                                      padding: const EdgeInsets.symmetric(
+                                      padding: EdgeInsets.symmetric(
                                         horizontal: 16,
-                                        vertical: 8,
+                                        vertical: timeline ? 3 : 8,
                                       ),
                                       child: Row(
                                         children: List.generate(7, (i) {
-                                          final date = selected
-                                                  .subtract(
-                                                    Duration(
-                                                      days:
-                                                          selected.weekday - 1,
-                                                    ),
-                                                  )
-                                                  .add(Duration(days: i)),
+                                          final date = DateTime(
+                                                selected.year,
+                                                selected.month,
+                                                selected.day -
+                                                    selected.weekday +
+                                                    1 +
+                                                    i,
+                                              ),
                                               active =
                                                   dayKey(date) ==
                                                   dayKey(selected),
@@ -977,11 +1040,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                                   dayKey(date) == dayKey(today);
                                           return Expanded(
                                             child: TextButton(
+                                              key: ValueKey(
+                                                'week-day-${dayKey(date)}',
+                                              ),
                                               style: TextButton.styleFrom(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      vertical: 10,
-                                                    ),
+                                                padding: EdgeInsets.symmetric(
+                                                  vertical: timeline ? 5 : 10,
+                                                ),
                                                 backgroundColor: active
                                                     ? p.accent
                                                     : null,
@@ -1041,40 +1106,14 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                         }),
                                       ),
                                     ),
-                                  if (scope == 'day')
-                                    Align(
-                                      alignment: Alignment.centerRight,
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 16,
-                                        ),
-                                        child:
-                                            CupertinoSlidingSegmentedControl<
-                                              bool
-                                            >(
-                                              groupValue: timeline,
-                                              children: const {
-                                                false: Text(
-                                                  '任务',
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                  ),
-                                                ),
-                                                true: Text(
-                                                  '24小时',
-                                                  style: TextStyle(
-                                                    fontSize: 11,
-                                                  ),
-                                                ),
-                                              },
-                                              onValueChanged: (v) {
-                                                if (v != null) {
-                                                  setState(
-                                                    () => timelineOverride = v,
-                                                  );
-                                                }
-                                              },
-                                            ),
+                                  if (scope == 'day' && !combineViews)
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                      ),
+                                      child: Align(
+                                        alignment: Alignment.centerRight,
+                                        child: dayViews(),
                                       ),
                                     ),
                                   Expanded(
@@ -1097,15 +1136,38 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                           )
                                         : scope == 'day' && timeline
                                         ? DayTimeline(
+                                            create: (start, end) =>
+                                                editRecord(null, start, end),
+                                            compose:
+                                                (
+                                                  start,
+                                                  end,
+                                                  title,
+                                                  color,
+                                                  font,
+                                                ) => editRecord(
+                                                  null,
+                                                  start,
+                                                  end,
+                                                  title: title,
+                                                  color: color,
+                                                  font: font,
+                                                ),
+                                            save: store.saveRecord,
+                                            merge: store.mergeRecords,
+                                            split: store.splitRecord,
                                             selectedDate: selected,
-                                            tasks: store.schedule(
-                                              scope,
-                                              selected,
-                                            ),
+                                            tasks: store.recordsFor(selected),
                                             appearance: a,
-                                            edit: (t) => edit(t),
-                                            toggle: (t) =>
-                                                run(() => store.toggleTask(t)),
+                                            edit: (r) => editRecord(
+                                              r,
+                                              r.startMinute!,
+                                              r.endMinute ??
+                                                  (r.startMinute! + 10).clamp(
+                                                    1,
+                                                    1440,
+                                                  ),
+                                            ),
                                           )
                                         : TaskList(
                                             showCounts: d != null,
@@ -1120,48 +1182,49 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                                                 run(() => store.toggleTask(t)),
                                           ),
                                   ),
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      16,
-                                      8,
-                                      16,
-                                      18,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Expanded(
-                                          child: TextField(
-                                            controller: quick,
-                                            style: TextStyle(color: p.text),
-                                            decoration: InputDecoration(
-                                              hintText: '添加日程',
-                                              hintStyle: TextStyle(
-                                                color: p.text.withValues(
-                                                  alpha: .45,
+                                  if (scope != 'day' || !timeline)
+                                    Padding(
+                                      padding: const EdgeInsets.fromLTRB(
+                                        16,
+                                        8,
+                                        16,
+                                        18,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: TextField(
+                                              controller: quick,
+                                              style: TextStyle(color: p.text),
+                                              decoration: InputDecoration(
+                                                hintText: '添加日程',
+                                                hintStyle: TextStyle(
+                                                  color: p.text.withValues(
+                                                    alpha: .45,
+                                                  ),
+                                                ),
+                                                fillColor: p.text.withValues(
+                                                  alpha: .05,
+                                                ),
+                                                suffixIcon: ActionIcon(
+                                                  CupertinoIcons
+                                                      .calendar_badge_plus,
+                                                  '详细添加',
+                                                  () => edit(),
                                                 ),
                                               ),
-                                              fillColor: p.text.withValues(
-                                                alpha: .05,
-                                              ),
-                                              suffixIcon: ActionIcon(
-                                                CupertinoIcons
-                                                    .calendar_badge_plus,
-                                                '详细添加',
-                                                () => edit(),
-                                              ),
+                                              onSubmitted: (_) => quickAdd(),
                                             ),
-                                            onSubmitted: (_) => quickAdd(),
                                           ),
-                                        ),
-                                        ActionIcon(
-                                          CupertinoIcons.add_circled_solid,
-                                          '添加',
-                                          adding ? null : quickAdd,
-                                          color: p.accent,
-                                        ),
-                                      ],
+                                          ActionIcon(
+                                            CupertinoIcons.add_circled_solid,
+                                            '添加',
+                                            adding ? null : quickAdd,
+                                            color: p.accent,
+                                          ),
+                                        ],
+                                      ),
                                     ),
-                                  ),
                                 ],
                               ),
                             ),
@@ -1851,6 +1914,7 @@ class CalendarWorkspace extends StatelessWidget {
 
 class TaskEditor extends StatefulWidget {
   final Todo? task;
+  final int? initialStart, initialEnd;
   final String initialTitle;
   final DateTime date;
   final String scope;
@@ -1860,6 +1924,8 @@ class TaskEditor extends StatefulWidget {
   const TaskEditor({
     super.key,
     this.task,
+    this.initialStart,
+    this.initialEnd,
     this.initialTitle = '',
     required this.date,
     required this.scope,
@@ -1882,31 +1948,17 @@ class _TaskEditorState extends State<TaskEditor> {
       ? widget.date
       : DateTime.parse(widget.task!.date);
   late DateTime? reminder = widget.task?.reminder?.toLocal();
-  late String timing = widget.task?.startMinute != null ? 'exact' : '';
-  late int startMinute = widget.task?.startMinute ?? 9 * 60,
-      endMinute = widget.task?.endMinute ?? minuteAfterStart(startMinute);
-  Future<void> pickTime(bool start) async {
-    final initial = start ? startMinute : endMinute;
-    final value = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay(hour: (initial ~/ 60) % 24, minute: initial % 60),
-      builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
-        child: child!,
-      ),
-    );
-    if (value != null && mounted) {
-      setState(() {
-        final minute = value.hour * 60 + value.minute;
-        if (start) {
-          startMinute = minute;
-          endMinute = minuteAfterStart(minute);
-        } else {
-          endMinute = minute == 0 ? 1440 : minute;
-        }
-      });
-    }
-  }
+  late final initial = plannerInterval(widget.initialStart, widget.initialEnd);
+  late String timing =
+      widget.task?.startMinute != null || widget.initialStart != null
+      ? 'exact'
+      : '';
+  late int start = widget.task?.startMinute ?? initial.$1;
+  late int? end = widget.task?.startMinute != null
+      ? widget.task!.endMinute
+      : initial.$2;
+  late List<String> photos = widget.task?.images ?? const [];
+  bool pickingPhoto = false;
 
   bool busy = false;
   String? error;
@@ -1917,13 +1969,9 @@ class _TaskEditorState extends State<TaskEditor> {
   }
 
   Future<void> save({bool delete = false}) async {
-    if (busy) return;
+    if (busy || pickingPhoto) return;
     if (!delete && title.text.trim().isEmpty) {
       setState(() => error = '请输入日程');
-      return;
-    }
-    if (!delete && timing == 'exact' && endMinute <= startMinute) {
-      setState(() => error = '结束时间应晚于开始时间');
       return;
     }
     if (!delete &&
@@ -1946,10 +1994,12 @@ class _TaskEditorState extends State<TaskEditor> {
           level: level,
           category: category,
           reminder: reminder,
-          startMinute: timing == 'exact' ? startMinute : null,
-          endMinute: timing == 'exact' ? endMinute : null,
+          startMinute: start,
+          endMinute: end,
+          clearEnd: end == null,
+          images: photos,
           clearTime: timing != 'exact',
-          timePeriod: '',
+          timePeriod: timing == 'exact' ? '' : widget.task?.timePeriod ?? '',
           clearReminder: reminder == null,
           deleted: delete,
         ),
@@ -2014,25 +2064,24 @@ class _TaskEditorState extends State<TaskEditor> {
         ],
       ),
       if (timing == 'exact')
-        Row(
-          children: [
-            const Text('开始', style: TextStyle(fontSize: 12)),
-            TextButton(
-              onPressed: () => pickTime(true),
-              child: Text(minuteLabel(startMinute)),
-            ),
-            const Spacer(),
-            const Text('结束', style: TextStyle(fontSize: 12)),
-            TextButton(
-              onPressed: () => pickTime(false),
-              child: Text(minuteLabel(endMinute)),
-            ),
-          ],
+        PlannerTimeFields(
+          start: start,
+          end: end,
+          onChanged: (from, until) => setState(() {
+            start = from;
+            end = until;
+          }),
         ),
       CategoryPicker(
         categories: taskCategories(widget.store.document.tasks),
         value: category,
         onChanged: (v) => setState(() => category = v),
+      ),
+      PlannerPhotos(
+        images: photos,
+        enabled: !busy,
+        onChanged: (value) => setState(() => photos = value),
+        onBusy: (value) => setState(() => pickingPhoto = value),
       ),
       const SizedBox(height: 4),
       SwitchListTile.adaptive(
@@ -2092,7 +2141,7 @@ class _TaskEditorState extends State<TaskEditor> {
         children: [
           if (widget.task != null)
             TextButton(
-              onPressed: busy ? null : () => save(delete: true),
+              onPressed: busy || pickingPhoto ? null : () => save(delete: true),
               child: const Text(
                 '删除',
                 style: TextStyle(color: Colors.redAccent),
@@ -2103,7 +2152,10 @@ class _TaskEditorState extends State<TaskEditor> {
             onPressed: busy ? null : () => Navigator.pop(context),
             child: const Text('取消'),
           ),
-          FilledButton(onPressed: busy ? null : save, child: const Text('保存')),
+          FilledButton(
+            onPressed: busy || pickingPhoto ? null : save,
+            child: const Text('保存'),
+          ),
         ],
       ),
     ],
