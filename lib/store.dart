@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart' show Color;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -24,6 +25,8 @@ Document mergeDocuments(Document local, Document remote) {
     final previous = tasks[t.id];
     if (previous == null || !t.updated.isBefore(previous.updated)) {
       tasks[t.id] = t;
+    } else {
+      tasks[t.id] = previous.retainingLocalDetails(t);
     }
   }
   final appearance = local.appearanceUpdated.isBefore(remote.appearanceUpdated)
@@ -84,6 +87,167 @@ Document mergeDocuments(Document local, Document remote) {
     })(),
     appearanceUpdated: appearance.appearanceUpdated,
   );
+}
+
+// Send references instead of duplicating photo data in calendar IPC requests.
+// Recheck them inside the single-writer queue before changing the document.
+String _taskVersion(Todo task) =>
+    sha256.convert(utf8.encode(jsonEncode(task.toJson()))).toString();
+
+Map<String, String> _taskRef(Todo task) => {
+  'id': task.id,
+  'version': _taskVersion(task),
+};
+
+Todo _checkedTask(Map<String, Todo> byId, dynamic ref) {
+  final request = object(ref);
+  final task = byId[request['id']];
+  if (task == null ||
+      task.deleted ||
+      request['version'] != _taskVersion(task)) {
+    throw Exception('日程已变更，请重新选择');
+  }
+  return task;
+}
+
+void _checkTimedTask(Todo task) {
+  final start = task.startMinute, end = task.endMinute;
+  final date = DateTime.tryParse(task.date);
+  if (task.deleted ||
+      task.id.isEmpty ||
+      task.id.startsWith('course:') ||
+      task.courseId != null ||
+      task.scope != 'day' ||
+      date == null ||
+      dayKey(date) != task.date ||
+      start == null ||
+      start < 0 ||
+      start >= 1440 ||
+      (end != null && (end <= start || end > 1440))) {
+    throw Exception('请选择有具体时间的日计划，课程不能合并');
+  }
+}
+
+DateTime _afterTasks(Iterable<Todo> tasks) {
+  var stamp = DateTime.now().toUtc();
+  for (final task in tasks) {
+    if (!stamp.isAfter(task.updated)) {
+      stamp = task.updated.toUtc().add(const Duration(microseconds: 1));
+    }
+  }
+  return stamp;
+}
+
+void _checkParts(List<Todo> parts, Map<String, Todo> byId) {
+  if (parts.length < 2) throw Exception('没有可拆回的原始日程');
+  final ids = <String>{};
+  for (final part in parts) {
+    _checkTimedTask(part);
+    if (part.parts.isNotEmpty ||
+        !ids.add(part.id) ||
+        byId[part.id]?.deleted == false) {
+      throw Exception('原始日程已变更，请重新选择');
+    }
+  }
+}
+
+Todo _tombstone(Todo task, DateTime stamp) =>
+    Todo.fromJson(task.copy(deleted: true, updated: stamp).toJson());
+
+String _combinedTitle(List<Todo> tasks) {
+  final title = tasks.map((t) => t.title).join(' · ');
+  if (title.length <= 160) return title;
+  // Keep the service's UTF-16 title limit without splitting surrogate pairs.
+  var end = 159;
+  if ((title.codeUnitAt(end - 1) & 0xfc00) == 0xd800) end--;
+  return '${title.substring(0, end)}…';
+}
+
+void _mergeTasks(Document next, List<dynamic> refs) {
+  final byId = {for (final t in next.tasks) t.id: t};
+  final selected = refs.map((ref) => _checkedTask(byId, ref)).toList()
+    ..sort(compareTaskTime);
+  final ids = selected.map((t) => t.id).toSet();
+  if (selected.length < 2 || ids.length != selected.length) {
+    throw Exception('请至少选择两项不同的日程');
+  }
+  final first = selected.first;
+  final parts = <Todo>[];
+  final photos = <String>{};
+  DateTime? reminder;
+  var end = 0;
+  for (final task in selected) {
+    _checkTimedTask(task);
+    if (task.date != first.date) throw Exception('只能合并同一天的日程');
+    if (task.parts.isNotEmpty) _checkParts(task.parts, byId);
+    parts.addAll(task.parts.isEmpty ? [task] : task.parts);
+    photos.addAll(task.images);
+    end = max(end, task.endMinute ?? minuteAfterStart(task.startMinute!));
+    final time = task.reminder;
+    if (!task.done &&
+        time != null &&
+        (reminder == null || time.isBefore(reminder))) {
+      reminder = time;
+    }
+  }
+  if (parts.map((t) => t.id).toSet().length != parts.length) {
+    throw Exception('原始日程重复，无法合并');
+  }
+  parts.sort(compareTaskTime);
+  final stamp = _afterTasks(selected);
+  for (final task in selected) {
+    byId[task.id] = _tombstone(task, stamp);
+  }
+  next.tasks = byId.values.toList()
+    ..add(
+      Todo(
+        title: _combinedTitle(selected),
+        date: first.date,
+        startMinute: first.startMinute,
+        endMinute: end,
+        level: first.level,
+        category: first.category,
+        sheetColor: first.sheetColor,
+        captionSize: first.captionSize,
+        captionColor: first.captionColor,
+        coverX:
+            selected.where((t) => t.images.isNotEmpty).firstOrNull?.coverX ?? 0,
+        coverY:
+            selected.where((t) => t.images.isNotEmpty).firstOrNull?.coverY ?? 0,
+        done: selected.every((task) => task.done),
+        reminder: reminder,
+        updated: stamp,
+        parts: parts,
+        images: photos.isEmpty ? null : photos.toList(),
+      ),
+    );
+}
+
+void _splitTask(Document next, dynamic ref) {
+  final byId = {for (final t in next.tasks) t.id: t};
+  final group = _checkedTask(byId, ref);
+  if (group.courseId != null || group.id.startsWith('course:')) {
+    throw Exception('课程不能拆分');
+  }
+  final parts = group.parts;
+  _checkParts(parts, byId);
+  final stamp = _afterTasks([
+    group,
+    ...parts,
+    for (final part in parts) ?byId[part.id],
+  ]);
+  final originals = parts.expand((t) => t.images).toSet();
+  final added = group.images.where((image) => !originals.contains(image));
+  byId[group.id] = _tombstone(group, stamp);
+  for (final part in parts) {
+    byId[part.id] = part.copy(
+      updated: stamp,
+      images: part == parts.first && added.isNotEmpty
+          ? [...part.images, ...added]
+          : null,
+    );
+  }
+  next.tasks = byId.values.toList();
 }
 
 class AppStore extends ChangeNotifier {
@@ -271,6 +435,7 @@ class AppStore extends ChangeNotifier {
   }
 
   void _acceptShared(Document shared) {
+    _separateOldRecords(shared);
     _captureShared(shared);
     document = shared;
     if (_deviceSettings['list'] != null) {
@@ -376,6 +541,7 @@ class AppStore extends ChangeNotifier {
         if (_token.isEmpty) account = null;
       }
       final saved = await storage.read(_key);
+      _loadRecords(saved);
       await _loadDeviceSettings();
       try {
         if (saved != null) {
@@ -420,8 +586,109 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _persist(Document next, {bool shared = false}) async {
+  // Private per-profile activities never enter the shared document, reminders,
+  // monthly plans or notification widgets. One atomic snapshot covers both lists.
+  List<Todo> _records = const [];
+  List<Todo> recordsFor(DateTime date) =>
+      _records.where((r) => !r.deleted && r.date == dayKey(date)).toList()
+        ..sort(compareTaskTime);
+
+  Todo _asRecord(Todo t) => t.copy(
+    done: false,
+    clearReminder: true,
+    updated: t.updated,
+    parts: t.parts.map(_asRecord).toList(),
+  );
+
+  void _loadRecords(Map<String, dynamic>? saved) {
+    final items = saved?['activityRecords'];
+    _records = items is List
+        ? items
+              .map((raw) => _asRecord(Todo.fromJson(object(raw))))
+              .where(
+                (r) =>
+                    !r.deleted &&
+                    r.startMinute != null &&
+                    r.courseId == null &&
+                    r.scope == 'day',
+              )
+              .toList()
+        : const [];
+  }
+
+  void _separateOldRecords(Document source) {
+    if (account != null) return;
+    // Only the old activity sheet assigned sheetColor. Never infer a history
+    // entry from a normal task's time, text or picture alone.
+    final legacy = source.tasks
+        .where(
+          (t) =>
+              !t.deleted &&
+              t.sheetColor != null &&
+              t.courseId == null &&
+              t.scope == 'day' &&
+              t.startMinute != null &&
+              t.reminder == null,
+        )
+        .toList();
+    if (legacy.isEmpty) return;
+    final seen = _records.map((t) => t.id).toSet();
+    _records = [
+      ..._records,
+      ...legacy.where((t) => seen.add(t.id)).map(_asRecord),
+    ];
+    final moved = legacy.map((t) => t.id).toSet();
+    source.tasks = source.tasks.where((t) => !moved.contains(t.id)).toList();
+  }
+
+  Future<void> _changeRecords(void Function(Document) change) {
+    final key = _key;
+    final op = _writes.then((_) async {
+      if (key != _key || peer != null) throw Exception('记录已切换，请重新打开');
+      final scratch = Document(tasks: [..._records]);
+      change(scratch);
+      final next = scratch.tasks.where((r) => !r.deleted).toList();
+      await _persist(document, records: next);
+      _records = next;
+      notifyListeners();
+    });
+    _writes = op.catchError((Object _) {});
+    return op;
+  }
+
+  Future<void> saveRecord(Todo record) => _changeRecords((scratch) {
+    final index = scratch.tasks.indexWhere((r) => r.id == record.id);
+    if (record.deleted) {
+      if (index >= 0) scratch.tasks.removeAt(index);
+      return;
+    }
+    _checkTimedTask(record);
+    if (record.title.trim().isEmpty && record.images.isEmpty) {
+      throw Exception('请写下活动或插入图片');
+    }
+    final value = _asRecord(record);
+    if (index < 0) {
+      scratch.tasks.add(value);
+    } else {
+      scratch.tasks[index] = value;
+    }
+  });
+
+  Future<void> mergeRecords(List<Todo> records) => _changeRecords((scratch) {
+    _mergeTasks(scratch, records.map(_taskRef).toList());
+  });
+
+  Future<void> splitRecord(Todo record) => _changeRecords((scratch) {
+    _splitTask(scratch, _taskRef(record));
+  });
+
+  Future<void> _persist(
+    Document next, {
+    bool shared = false,
+    List<Todo>? records,
+  }) async {
     await storage.write(_key, {
+      'activityRecords': (records ?? _records).map((r) => r.toJson()).toList(),
       'document': (shared ? next : _canonical(next)).toJson(),
       'revision': revision,
     });
@@ -458,6 +725,10 @@ class AppStore extends ChangeNotifier {
       final settings = {..._deviceSettings};
       bool settingsOnly = false;
       switch (action['type']) {
+        case 'mergeTasks':
+          _mergeTasks(next, action['tasks'] as List<dynamic>);
+        case 'splitTask':
+          _splitTask(next, action['task']);
         case 'course':
           final course = Course.fromJson(object(action['value']));
           final index = next.courses.indexWhere((c) => c.id == course.id);
@@ -520,6 +791,9 @@ class AppStore extends ChangeNotifier {
           if (index < 0) {
             next.tasks.add(task);
           } else {
+            if (next.tasks[index].deleted && !task.deleted) {
+              throw Exception('日程已删除或合并，请重新选择');
+            }
             next.tasks[index] = task;
           }
         case 'appearance':
@@ -596,6 +870,10 @@ class AppStore extends ChangeNotifier {
 
   Future<void> saveTask(Todo task) =>
       dispatch({'type': 'task', 'task': task.toJson()});
+  Future<void> mergeTasks(List<Todo> tasks) =>
+      dispatch({'type': 'mergeTasks', 'tasks': tasks.map(_taskRef).toList()});
+  Future<void> splitTask(Todo task) =>
+      dispatch({'type': 'splitTask', 'task': _taskRef(task)});
   Future<void> saveAppearance(String layout, Appearance value) => dispatch({
     'type': 'appearance',
     'layout': layout,
@@ -611,6 +889,7 @@ class AppStore extends ChangeNotifier {
     account = null;
     local = true;
     revision = 0;
+    _loadRecords(saved);
     await _loadDeviceSettings();
     _acceptShared(next);
     generation++;
@@ -696,6 +975,7 @@ class AppStore extends ChangeNotifier {
     bool register,
   ) async {
     await flushDrafts();
+    final previousRecords = _records;
     final previousAccount = account,
         previousToken = _token,
         previousDocument = document,
@@ -720,6 +1000,7 @@ class AppStore extends ChangeNotifier {
       revision = 0;
       generation++;
       final saved = await storage.read(_key);
+      _loadRecords(saved);
       await _loadDeviceSettings();
       _acceptShared(
         saved == null
@@ -733,6 +1014,7 @@ class AppStore extends ChangeNotifier {
     } catch (_) {
       account = previousAccount;
       _token = previousToken;
+      _records = previousRecords;
       document = previousDocument;
       local = previousLocal;
       revision = previousRevision;
@@ -764,6 +1046,7 @@ class AppStore extends ChangeNotifier {
     account = null;
     local = false;
     document = Document();
+    _records = const [];
     _deviceSettings = {};
     _sharedStyles = {};
     generation++;

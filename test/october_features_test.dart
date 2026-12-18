@@ -76,7 +76,7 @@ void main() {
   );
 
   testWidgets(
-    'detailed add carries the quick draft, saves its category and defaults end to next minute',
+    'detailed add carries the quick draft, saves its category and defaults end to next ten minutes',
     (tester) async {
       tester.view.physicalSize = const Size(700, 850);
       tester.view.devicePixelRatio = 1;
@@ -112,7 +112,7 @@ void main() {
       await tester.tap(find.text('具体时间'));
       await tester.pumpAndSettle();
       expect(find.text('09:00'), findsOneWidget);
-      expect(find.text('09:01'), findsOneWidget);
+      expect(find.text('09:10'), findsOneWidget);
       await tester.tap(find.byTooltip('任务类别').last);
       await tester.pumpAndSettle();
       await tester.tap(find.text('学习').last);
@@ -122,7 +122,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(store.document.tasks.last.title, '计划草稿');
       expect(store.document.tasks.last.category, '学习');
-      expect(store.document.tasks.last.endMinute, 541);
+      expect(store.document.tasks.last.endMinute, 550);
       expect(
         tester
             .widget<TextField>(find.widgetWithText(TextField, '添加日程'))
